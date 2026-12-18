@@ -21,6 +21,13 @@ const getCharacterTimestamp = (c: any): number => {
   if (!c || typeof c !== 'object') return 0;
   const raw = c.updatedAt || c.updated_at || c.createdAt || c.created_at;
   if (!raw) return 0;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
+  if (typeof raw === 'object') {
+    const secs = raw.seconds ?? raw._seconds;
+    if (typeof secs === 'number' && Number.isFinite(secs)) {
+      return secs * 1000;
+    }
+  }
   const ms = new Date(raw).getTime();
   return Number.isFinite(ms) ? ms : 0;
 };

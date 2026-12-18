@@ -82,6 +82,15 @@ async function startServer() {
   app.use(cors({ origin: true, credentials: true }));
   app.options('*', cors({ origin: true, credentials: true }));
 
+  const observedSelfHosts = new Set<string>(['localhost:3000', '127.0.0.1:3000', '0.0.0.0:3000', 'demonsdespair.app.br', 'www.demonsdespair.app.br']);
+  app.use((req, _res, next) => {
+    const reqHost = (req.headers.host || '').trim().toLowerCase();
+    const xHost = ((req.headers['x-forwarded-host'] as string) || '').trim().toLowerCase();
+    if (reqHost) observedSelfHosts.add(reqHost);
+    if (xHost) observedSelfHosts.add(xHost);
+    next();
+  });
+
   // Standard local Supabase JWT anon key
   const STANDARD_LOCAL_JWT = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9.CRXP1A7WOeoJeXxjNni43kdQwgnWNRebZhBc_4bXn6U";
   const SUPABASE_CONFIG_PATH = path.join(process.cwd(), "data", "supabase_config.json");
@@ -170,6 +179,13 @@ async function startServer() {
     if (!entity || typeof entity !== "object") return 0;
     const raw = entity.updatedAt || entity.updated_at || entity.createdAt || entity.created_at;
     if (!raw) return 0;
+    if (typeof raw === "number") return Number.isFinite(raw) ? raw : 0;
+    if (typeof raw === "object") {
+      const secs = raw.seconds ?? raw._seconds;
+      if (typeof secs === "number" && Number.isFinite(secs)) {
+        return secs * 1000;
+      }
+    }
     const ms = new Date(raw).getTime();
     return Number.isFinite(ms) ? ms : 0;
   }
@@ -319,11 +335,15 @@ async function startServer() {
   function isAppSelfOrigin(targetUrl: string, req?: express.Request): boolean {
     try {
       const u = new URL(targetUrl);
+      const uHostLower = u.host.toLowerCase();
+      if (observedSelfHosts.has(uHostLower)) {
+        return true;
+      }
       if (req) {
-        const reqHost = req.headers.host || '';
-        if (u.host === reqHost) return true;
-        const xHost = (req.headers['x-forwarded-host'] as string) || '';
-        if (xHost && u.host === xHost) return true;
+        const reqHost = (req.headers.host || '').toLowerCase();
+        if (reqHost && uHostLower === reqHost) return true;
+        const xHost = ((req.headers['x-forwarded-host'] as string) || '').toLowerCase();
+        if (xHost && uHostLower === xHost) return true;
       }
       if (u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '0.0.0.0') {
         if (String(u.port) === '3000' || !u.port) return true;
@@ -478,7 +498,7 @@ async function startServer() {
             if (!res.headersSent) {
               // Resilient internal store fallback when target Supabase port is not running
               if (targetPath.startsWith('/auth/v1/health')) {
-                return res.status(503).json({ status: "offline", name: "GoTrue", version: "DemonsDespair-v1.15.13", error: "Local Supabase unavailable" });
+                return res.status(503).json({ status: "offline", name: "GoTrue", version: "DemonsDespair-v1.15.15", error: "Local Supabase unavailable" });
               }
 
               if (targetPath.startsWith('/rest/v1/characters')) {
@@ -848,7 +868,7 @@ async function startServer() {
         const timeout = setTimeout(() => controller.abort(), 2500);
         const start = Date.now();
         const headers: Record<string, string> = { 
-          "User-Agent": "DemonsDespair/1.15.13",
+          "User-Agent": "DemonsDespair/1.15.15",
           "apikey": anonKey,
           "Authorization": `Bearer ${anonKey}`
         };
@@ -1045,19 +1065,33 @@ async function startServer() {
       return isSupabaseOnline;
     }
     lastSupabaseHealthCheck = now;
-    try {
-      const controller = new AbortController();
-      const t = setTimeout(() => controller.abort(), 800);
-      const res = await fetch(`${getTargetSupabase()}/auth/v1/health`, {
-        headers: { apikey: SERVICE_ROLE_KEY },
-        signal: controller.signal,
-      });
-      clearTimeout(t);
-      isSupabaseOnline = res.ok || res.status < 500;
-    } catch {
-      isSupabaseOnline = false;
+    const activeTarget = getTargetSupabase();
+    // Always prioritize local Supabase on PC (127.0.0.1:54321 / localhost:54321) before any stale tunnel env URL
+    const ordered = activeTarget.includes('trycloudflare.com') || isAppSelfOrigin(activeTarget)
+      ? ["http://127.0.0.1:54321", "http://localhost:54321", activeTarget]
+      : ["http://127.0.0.1:54321", "http://localhost:54321", activeTarget];
+    const candidates = Array.from(new Set(ordered)).filter(u => u && !isAppSelfOrigin(u));
+
+    for (const candidate of candidates) {
+      try {
+        const controller = new AbortController();
+        const t = setTimeout(() => controller.abort(), 800);
+        const res = await fetch(`${candidate}/auth/v1/health`, {
+          headers: { apikey: SERVICE_ROLE_KEY },
+          signal: controller.signal,
+        });
+        clearTimeout(t);
+        if (res.ok || res.status < 500) {
+          verifiedWorkingSupabaseUrl = candidate;
+          isSupabaseOnline = true;
+          return true;
+        }
+      } catch {
+        // try next candidate
+      }
     }
-    return isSupabaseOnline;
+    isSupabaseOnline = false;
+    return false;
   }
 
   // Real-time VTT Event Stream & WebSocket Manager for sub-10ms instant multi-player sync
@@ -1185,8 +1219,9 @@ async function startServer() {
               // 2. Debounced asynchronous file persist
               saveVttStore(currentStore);
 
-              // 3. Background mirror to Supabase
-              try {
+              // 3. Background mirror to Supabase (only when reachable)
+              isSupabaseReachable().then((ok) => {
+                if (!ok) return;
                 for (const tk of incomingTokens) {
                   if (!tk || !tk.id) continue;
                   fetch(`${getTargetSupabase()}/rest/v1/tokens`, {
@@ -1205,7 +1240,7 @@ async function startServer() {
                     })
                   }).catch(() => {});
                 }
-              } catch {}
+              }).catch(() => {});
             }
           } else if (msg.type === 'token_remove' || msg.type === 'remove_token') {
             const tokenId = msg.tokenId || (msg.token && msg.token.id);
@@ -1216,12 +1251,13 @@ async function startServer() {
               broadcastVtt(campaignId, { type: "vtt_tokens", tokens: currentCampVtt.tokens, config: currentCampVtt.config });
               saveVttStore(currentStore);
 
-              try {
+              isSupabaseReachable().then((ok) => {
+                if (!ok) return;
                 fetch(`${getTargetSupabase()}/rest/v1/tokens?id=eq.${encodeURIComponent(tokenId)}`, {
                   method: "DELETE",
                   headers: { apikey: SERVICE_ROLE_KEY, Authorization: `Bearer ${SERVICE_ROLE_KEY}` }
                 }).catch(() => {});
-              } catch {}
+              }).catch(() => {});
             }
           } else if (msg.type === 'clear_tokens') {
             currentCampVtt.tokens = [];
@@ -1408,8 +1444,9 @@ async function startServer() {
     // Instant zero-latency SSE push to all other players in this campaign
     broadcastVtt(campaignId, { type: "vtt_tokens", tokens: currentTokens, config: campVtt.config });
 
-    // Save to Supabase in background
-    try {
+    // Save to Supabase in background only when reachable
+    isSupabaseReachable().then((ok) => {
+      if (!ok) return;
       for (const tk of incoming) {
         if (!tk || !tk.id) continue;
         fetch(`${getTargetSupabase()}/rest/v1/tokens`, {
@@ -1428,7 +1465,7 @@ async function startServer() {
           })
         }).catch(() => {});
       }
-    } catch (e) {}
+    }).catch(() => {});
 
     return res.json({ success: true, count: currentTokens.length, tokens: currentTokens });
   });
@@ -1446,7 +1483,8 @@ async function startServer() {
       broadcastVtt(campaignId, { type: "vtt_tokens", tokens: store[campaignId].tokens || [], config: store[campaignId].config });
     }
 
-    try {
+    isSupabaseReachable().then((ok) => {
+      if (!ok) return;
       fetch(`${getTargetSupabase()}/rest/v1/tokens?id=eq.${encodeURIComponent(tokenId)}`, {
         method: "DELETE",
         headers: {
@@ -1454,7 +1492,7 @@ async function startServer() {
           Authorization: `Bearer ${SERVICE_ROLE_KEY}`
         }
       }).catch(() => {});
-    } catch (e) {}
+    }).catch(() => {});
 
     return res.json({ success: true, tokenId });
   });
@@ -1472,7 +1510,8 @@ async function startServer() {
       broadcastVtt(campaignId, { type: "vtt_tokens", tokens: [], config: store[campaignId].config });
     }
 
-    try {
+    isSupabaseReachable().then((ok) => {
+      if (!ok) return;
       fetch(`${getTargetSupabase()}/rest/v1/tokens?campaign_id=eq.${encodeURIComponent(campaignId)}`, {
         method: "DELETE",
         headers: {
@@ -1480,7 +1519,7 @@ async function startServer() {
           Authorization: `Bearer ${SERVICE_ROLE_KEY}`
         }
       }).catch(() => {});
-    } catch (e) {}
+    }).catch(() => {});
 
     return res.json({ success: true, campaignId });
   });
@@ -1502,8 +1541,9 @@ async function startServer() {
     // Instant SSE broadcast
     broadcastVtt(campaignId, { type: "vtt_config", tokens: campVtt.tokens || [], config: updatedConfig });
 
-    // Save map config to Supabase in background
-    try {
+    // Save map config to Supabase in background (schema: campaign_id, config_id, data, updated_at)
+    isSupabaseReachable().then((ok) => {
+      if (!ok) return;
       fetch(`${getTargetSupabase()}/rest/v1/campaign_configs`, {
         method: "POST",
         headers: {
@@ -1513,15 +1553,13 @@ async function startServer() {
           Prefer: "resolution=merge-duplicates"
         },
         body: JSON.stringify({
-          id: `${campaignId}_map`,
           campaign_id: campaignId,
           config_id: "map",
           data: updatedConfig,
-          mapUrl: updatedConfig.mapUrl || "",
           updated_at: new Date().toISOString()
         })
       }).catch(() => {});
-    } catch (e) {}
+    }).catch(() => {});
 
     return res.json({ success: true, config: updatedConfig });
   });
@@ -2682,12 +2720,10 @@ async function startServer() {
             }
           }
 
-          // Push entries from store to Supabase
+          // Push entries from store to Supabase (both materials & bestiary share columns: id, master_id, data, updated_at)
           for (const entry of Object.values(bucket.entries)) {
             if (!entry || !entry.id || bucket.deletedIds[entry.id]) continue;
-            const payload = libType === "bestiary"
-              ? { id: entry.id, master_id: targetUid, name: entry.name || "Sem Nome", data: entry, updated_at: entry.updatedAt || new Date().toISOString() }
-              : { id: entry.id, master_id: targetUid, data: entry, updated_at: entry.updatedAt || new Date().toISOString() };
+            const payload = { id: entry.id, master_id: targetUid, data: entry, updated_at: entry.updatedAt || new Date().toISOString() };
             await fetch(`${getTargetSupabase()}/rest/v1/${libType}`, {
               method: "POST",
               headers: {
@@ -3110,6 +3146,8 @@ Escreva o relatório em português técnico, refinado, mas muito prático e pres
 
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on port ${PORT}`);
+    // Immediately probe local Supabase (127.0.0.1:54321) so verifiedWorkingSupabaseUrl locks in without hitting dead tunnels
+    isSupabaseReachable().catch(() => {});
   });
 }
 

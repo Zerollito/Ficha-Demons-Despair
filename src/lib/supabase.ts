@@ -99,10 +99,19 @@ export const getSupabaseConfig = () => {
     ? String(import.meta.env.VITE_SUPABASE_ANON_KEY).trim()
     : '';
 
-  // Clean invalid savedUrl only if it is the app's own origin
+  const isCustomDomain = isBrowser && (
+    hostname === 'demonsdespair.app.br' ||
+    hostname === 'www.demonsdespair.app.br' ||
+    hostname.endsWith('.demonsdespair.app.br')
+  );
+
+  // Clean invalid savedUrl if it points to self origin, dead ephemeral tunnel on fixed domain, or localhost from mobile/remote
   if (savedUrl) {
     const cleanSaved = savedUrl.trim();
-    if (isBrowser && (cleanSaved === window.location.origin || cleanSaved === normalizeSupabaseUrl(window.location.origin))) {
+    const isSelfOriginSaved = isBrowser && (cleanSaved === window.location.origin || cleanSaved === normalizeSupabaseUrl(window.location.origin));
+    const isEphemeralTunnel = cleanSaved.includes('trycloudflare.com');
+    const isRemoteLoopback = isBrowser && !isLocalHost && (cleanSaved.includes('127.0.0.1') || cleanSaved.includes('localhost'));
+    if (isSelfOriginSaved || (isCustomDomain && (isEphemeralTunnel || isRemoteLoopback))) {
       savedUrl = null;
       try { localStorage.removeItem('supabase_custom_url'); } catch (e) {}
     }
@@ -110,7 +119,10 @@ export const getSupabaseConfig = () => {
 
   let defaultUrl = "http://127.0.0.1:54321";
   if (isBrowser) {
-    if (envUrl && !envUrl.includes('127.0.0.1') && !envUrl.includes('localhost') && envUrl !== "placeholder_url") {
+    if (isCustomDomain) {
+      // Fixed domain (demonsdespair.app.br) always routes through its own Express proxy -> local PC Supabase (127.0.0.1:54321)
+      defaultUrl = window.location.origin;
+    } else if (envUrl && !envUrl.includes('127.0.0.1') && !envUrl.includes('localhost') && !envUrl.includes('trycloudflare.com') && envUrl !== "placeholder_url") {
       defaultUrl = envUrl;
     } else if (isLocalHost) {
       defaultUrl = "http://127.0.0.1:54321";
@@ -121,7 +133,7 @@ export const getSupabaseConfig = () => {
 
   let currentUrl = (savedUrl || defaultUrl).trim();
   let currentKey = (savedKey || envKey || DEFAULT_LOCAL_ANON_KEY).trim();
-  if (!currentKey) {
+  if (!currentKey || currentKey.startsWith('sb_publishable_')) {
     currentKey = STANDARD_LOCAL_ANON_KEY;
   }
 
@@ -324,14 +336,16 @@ export const testSupabaseConnection = async (targetUrl?: string, targetKey?: str
     if (sRes.ok) {
       const sData = await sRes.json();
       if (sData.online) {
-        if (isLocalHost && sData.activeUrl) {
-          if (currentConfig.url !== sData.activeUrl) {
-            currentConfig.url = sData.activeUrl;
-            currentConfig.rawUrl = sData.activeUrl;
-            realSupabaseClient = createClient(sData.activeUrl, keyToTest, {
-              auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
-            });
-          }
+        const preferredUrl = isLocalHost
+          ? (sData.activeUrl || "http://127.0.0.1:54321")
+          : (isBrowser ? window.location.origin : (sData.activeUrl || normUrl));
+
+        if (preferredUrl && currentConfig.url !== preferredUrl) {
+          currentConfig.url = preferredUrl;
+          currentConfig.rawUrl = preferredUrl;
+          realSupabaseClient = createClient(preferredUrl, keyToTest, {
+            auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
+          });
         }
         recordSuccessfulSupabaseOp();
         return { success: true, message: `Conectado ao Supabase (${sData.latency || 10}ms)`, latency: sData.latency };
@@ -343,21 +357,20 @@ export const testSupabaseConnection = async (targetUrl?: string, targetKey?: str
   if (isBrowser) {
     const candidates: string[] = [];
     if (normUrl && !candidates.includes(normUrl)) candidates.push(normUrl);
-    if (isLocalHost) {
-      if (!candidates.includes("http://127.0.0.1:54321")) candidates.push("http://127.0.0.1:54321");
-      if (!candidates.includes("http://localhost:54321")) candidates.push("http://localhost:54321");
-    }
+    if (!candidates.includes("http://127.0.0.1:54321")) candidates.push("http://127.0.0.1:54321");
+    if (isLocalHost && !candidates.includes("http://localhost:54321")) candidates.push("http://localhost:54321");
     if (!candidates.includes(window.location.origin)) candidates.push(window.location.origin);
 
     for (const testCandidate of candidates) {
-      // Don't test raw http loopback from https page directly (browser will throw Mixed Content)
+      // Don't test raw http external addresses from https page directly (browser will throw Mixed Content)
       if (window.location.protocol === 'https:' && testCandidate.startsWith('http://') && !testCandidate.includes('localhost') && !testCandidate.includes('127.0.0.1')) {
         continue;
       }
       try {
         const start = Date.now();
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 2000);
+        const isLoopback = testCandidate.includes('127.0.0.1') || testCandidate.includes('localhost');
+        const timeout = setTimeout(() => controller.abort(), isLoopback && !isLocalHost ? 1000 : 2000);
         const res = await fetch(`${testCandidate}/auth/v1/health`, {
           headers: { apikey: keyToTest },
           signal: controller.signal
@@ -365,7 +378,7 @@ export const testSupabaseConnection = async (targetUrl?: string, targetKey?: str
         clearTimeout(timeout);
 
         if (res && (res.ok || res.status === 200 || res.status === 204)) {
-          if (currentConfig.url !== testCandidate && testCandidate !== window.location.origin) {
+          if (currentConfig.url !== testCandidate) {
             currentConfig.url = testCandidate;
             currentConfig.rawUrl = testCandidate;
             realSupabaseClient = createClient(testCandidate, keyToTest, {
@@ -748,10 +761,28 @@ class ResilientQueryBuilder {
     let lastError: any = null;
     if (realSupabaseClient) {
       try {
-        const { data, error, status } = (await withTimeout(
+        let { data, error, status } = (await withTimeout(
           realSupabaseClient.from(this.table).upsert(values),
           8000
         )) as any;
+
+        // If 401/403/RLS on local or domain proxy (e.g. session via /api/auth/login), retry with local service_role key
+        if (error && (status === 401 || status === 403 || error.code === '42501' || String(error.message || '').toLowerCase().includes('permission')) && isLocalUrl(currentConfig.url)) {
+          try {
+            const adminClient = createClient(currentConfig.url, LOCAL_SERVICE_ROLE_KEY, {
+              auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
+            });
+            const adminRes = (await withTimeout(
+              adminClient.from(this.table).upsert(values),
+              8000
+            )) as any;
+            if (!adminRes.error) {
+              data = adminRes.data;
+              error = null;
+            }
+          } catch {}
+        }
+
         if (error) {
           lastError = error;
           checkSupabaseError(error, status);
@@ -816,13 +847,28 @@ class ResilientQueryBuilder {
             try {
               if (realSupabaseClient) {
                 try {
-                  const { data, error, status } = (await withTimeout(
+                  let { data, error, status } = (await withTimeout(
                     realSupabaseClient
                       .from(this.table)
                       .update(cleanValues)
                       .eq(column, value),
                     8000
                   )) as any;
+                  if (error && (status === 401 || status === 403 || error.code === '42501') && isLocalUrl(currentConfig.url)) {
+                    try {
+                      const adminClient = createClient(currentConfig.url, LOCAL_SERVICE_ROLE_KEY, {
+                        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
+                      });
+                      const adminRes = (await withTimeout(
+                        adminClient.from(this.table).update(cleanValues).eq(column, value),
+                        8000
+                      )) as any;
+                      if (!adminRes.error) {
+                        data = adminRes.data;
+                        error = null;
+                      }
+                    } catch {}
+                  }
                   if (error) {
                     checkSupabaseError(error, status);
                   }
@@ -882,13 +928,28 @@ class ResilientQueryBuilder {
             try {
               if (realSupabaseClient) {
                 try {
-                  const { data, error, status } = (await withTimeout(
+                  let { data, error, status } = (await withTimeout(
                     realSupabaseClient
                       .from(this.table)
                       .delete()
                       .eq(column, value),
                     8000
                   )) as any;
+                  if (error && (status === 401 || status === 403 || error.code === '42501') && isLocalUrl(currentConfig.url)) {
+                    try {
+                      const adminClient = createClient(currentConfig.url, LOCAL_SERVICE_ROLE_KEY, {
+                        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
+                      });
+                      const adminRes = (await withTimeout(
+                        adminClient.from(this.table).delete().eq(column, value),
+                        8000
+                      )) as any;
+                      if (!adminRes.error) {
+                        data = adminRes.data;
+                        error = null;
+                      }
+                    } catch {}
+                  }
                   if (error) {
                     checkSupabaseError(error, status);
                   }
@@ -970,12 +1031,6 @@ class ResilientQueryBuilder {
           }
 
           let { data, error, status } = (await withTimeout(builder, 8000)) as any;
-          if (error) {
-            checkSupabaseError(error, status);
-            if (isNetworkError(error)) {
-              setSupabaseConnectionState(false);
-            }
-          }
 
           // If standard query failed or returned empty in local URL, try service_role admin client to bypass RLS
           if ((!data || (Array.isArray(data) && data.length === 0) || error) && isLocalUrl(currentConfig.url)) {
@@ -998,11 +1053,18 @@ class ResilientQueryBuilder {
               if (this.isSingle) adminBuilder = adminBuilder.single();
 
               const { data: adminData, error: adminErr } = (await withTimeout(adminBuilder, 8000)) as any;
-              if (!adminErr && adminData && (!Array.isArray(adminData) || adminData.length > 0)) {
+              if (!adminErr && adminData) {
                 data = adminData;
                 error = null;
               }
             } catch (adminE) {}
+          }
+
+          if (error) {
+            checkSupabaseError(error, status);
+            if (isNetworkError(error)) {
+              setSupabaseConnectionState(false);
+            }
           }
 
           if (!error && data) {

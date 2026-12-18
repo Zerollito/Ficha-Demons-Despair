@@ -119,7 +119,7 @@ import {
   isSupabaseConnected as initialSupabaseConnected
 } from "./lib/supabase";
 import type { FirebaseUserLike as User } from "./lib/supabase";
-import { subscribeToUserCharacters, saveCharacterToFirestore, deleteCharacterFromFirestore, getMaxCapacity, isFirearmItem, isBowItem, applyServerDeletedBlacklist, removeCharacterFromDeletedBlacklist } from "./services/characterService";
+import { subscribeToUserCharacters, saveCharacterToFirestore, deleteCharacterFromFirestore, getMaxCapacity, isFirearmItem, isBowItem, applyServerDeletedBlacklist, removeCharacterFromDeletedBlacklist, getDeletedCharactersBlacklist } from "./services/characterService";
 import { 
   createCampaign, 
   saveCampaign,
@@ -1391,14 +1391,20 @@ function App() {
     if (user) {
       setState(prev => {
         const userEmailLower = (user.email || '').trim().toLowerCase();
+        const persistedBlacklist = getDeletedCharactersBlacklist();
+        const isBlacklisted = (id?: string) => !id || deletedCharsRef.current.has(id) || persistedBlacklist.has(id);
+        const restoredDirtyIds = new Set(prev.dirtyCharacterIds || []);
 
         // Filter and adopt only characters that belong to this account or are genuinely unowned guests
         const userCharacters = prev.characters.filter(char => {
-          return isCharacterOwnedByCurrentUser(char, user);
+          return !isBlacklisted(char.id) && isCharacterOwnedByCurrentUser(char, user);
         }).map(char => {
           const charEmailLower = (char.userEmail || '').trim().toLowerCase();
           const isUnownedGuest = !charEmailLower || charEmailLower.startsWith('guest_');
           if (isUnownedGuest) {
+            if (char.nome && char.nome !== 'Novo Personagem') {
+              restoredDirtyIds.add(char.id);
+            }
             return {
               ...char,
               userEmail: userEmailLower
@@ -1416,8 +1422,22 @@ function App() {
             if (accountSavedRaw) {
               const parsed = JSON.parse(accountSavedRaw);
               if (Array.isArray(parsed) && parsed.length > 0) {
-                console.log(`⚡ [Account Restore] Restauradas ${parsed.length} fichas do cache da conta: ${userEmailLower}`);
-                finalChars = parsed.map(sanitizeCharacter);
+                const validRestored = parsed
+                  .map(sanitizeCharacter)
+                  .filter(c => !isBlacklisted(c.id));
+                if (validRestored.length > 0) {
+                  console.log(`⚡ [Account Restore] Restauradas ${validRestored.length} fichas do cache da conta: ${userEmailLower}`);
+                  finalChars = validRestored.map(c => {
+                    if (c.nome && c.nome !== 'Novo Personagem') {
+                      restoredDirtyIds.add(c.id);
+                    }
+                    return {
+                      ...c,
+                      userEmail: c.userEmail || userEmailLower,
+                      updatedAt: c.updatedAt || new Date().toISOString()
+                    };
+                  });
+                }
               }
             }
           } catch (e) {}
@@ -1427,6 +1447,7 @@ function App() {
         if (!hasRealChars) {
           const rescued = rescueAllLocalCharacters();
           const ownRescued = rescued.filter(c => {
+            if (isBlacklisted(c.id)) return false;
             const cEmail = (c.userEmail || c.user_email || c.email || '').trim().toLowerCase();
             const isSameEmail = Boolean(userEmailLower && cEmail && userEmailLower === cEmail);
             const isUnownedGuest = !cEmail || cEmail.startsWith('guest_');
@@ -1438,9 +1459,14 @@ function App() {
             finalChars = ownRescued.map(c => {
               const cEmail = (c.userEmail || c.user_email || c.email || '').trim().toLowerCase();
               const isUnownedGuest = !cEmail || cEmail.startsWith('guest_');
+              const sanitized = sanitizeCharacter(c);
+              if (sanitized.nome && sanitized.nome !== 'Novo Personagem') {
+                restoredDirtyIds.add(sanitized.id);
+              }
               return {
-                ...sanitizeCharacter(c),
-                userEmail: isUnownedGuest ? userEmailLower : (cEmail || userEmailLower)
+                ...sanitized,
+                userEmail: isUnownedGuest ? userEmailLower : (cEmail || userEmailLower),
+                updatedAt: sanitized.updatedAt || new Date().toISOString()
               };
             });
           }
@@ -1450,7 +1476,7 @@ function App() {
           ...prev,
           characters: finalChars,
           activeCharacterId: finalChars.length > 0 ? (finalChars.some(c => c.id === prev.activeCharacterId) ? prev.activeCharacterId : finalChars[0].id) : "",
-          dirtyCharacterIds: prev.dirtyCharacterIds || []
+          dirtyCharacterIds: Array.from(restoredDirtyIds)
         };
       });
     } else {
@@ -1492,6 +1518,13 @@ function App() {
       if (!c || typeof c !== 'object') return 0;
       const raw = c.updatedAt || c.updated_at || c.createdAt || c.created_at;
       if (!raw) return 0;
+      if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
+      if (typeof raw === 'object') {
+        const secs = raw.seconds ?? raw._seconds;
+        if (typeof secs === 'number' && Number.isFinite(secs)) {
+          return secs * 1000;
+        }
+      }
       const ms = new Date(raw).getTime();
       return Number.isFinite(ms) ? ms : 0;
     };
@@ -1525,8 +1558,12 @@ function App() {
       });
 
       const userEmailLower = user.email.trim().toLowerCase();
+      const initialBlacklist = new Set([
+        ...Array.from(deletedCharsRef.current),
+        ...Array.from(getDeletedCharactersBlacklist())
+      ]);
       const localOwnChars = (state.characters || []).filter(c => {
-        if (!c || !c.id || deletedCharsRef.current.has(c.id)) return false;
+        if (!c || !c.id || initialBlacklist.has(c.id)) return false;
         if (c.nome === "Novo Personagem" && (!c.armas || c.armas.length === 0) && (!c.magias || c.magias.length === 0)) return false;
         const cEmail = (c.userEmail || "").trim().toLowerCase();
         return !cEmail || cEmail === userEmailLower;
@@ -1548,7 +1585,10 @@ function App() {
 
         if (data.characters && Array.isArray(data.characters)) {
           console.log(`📡 [App Master Sync] ${data.characters.length} fichas sincronizadas com o servidor para ${user.email}`);
-          const blacklist = deletedCharsRef.current;
+          const blacklist = new Set([
+            ...Array.from(deletedCharsRef.current),
+            ...Array.from(getDeletedCharactersBlacklist())
+          ]);
           const valid = data.characters
             .filter((c: any) => c && c.id && !blacklist.has(c.id))
             .map((c: any) => ({ ...sanitizeCharacter(c), isRemoteSynced: true }));
@@ -1600,12 +1640,19 @@ function App() {
         setIsLoadingSync(false);
       }
 
+      const subBlacklist = new Set([
+        ...Array.from(deletedCharsRef.current),
+        ...Array.from(getDeletedCharactersBlacklist())
+      ]);
       const sanitizedFireChars = fireChars
-        .filter(fc => !deletedCharsRef.current.has(fc.id))
+        .filter(fc => !subBlacklist.has(fc.id))
         .map(fc => ({ ...sanitizeCharacter(fc), isRemoteSynced: true }));
 
       setState(prev => {
-        const blacklist = deletedCharsRef.current;
+        const blacklist = new Set([
+          ...Array.from(deletedCharsRef.current),
+          ...Array.from(getDeletedCharactersBlacklist())
+        ]);
         const dirtyIds = new Set((prev.dirtyCharacterIds || []).filter(id => !blacklist.has(id)));
         
         let localCharacters = (prev.characters || []).filter(c => !blacklist.has(c.id));
@@ -1667,20 +1714,14 @@ function App() {
             return true;
           }
 
-          const wasPreviouslySynced = lc.isRemoteSynced || !!lastSyncedRef.current[lc.id];
           const isDefaultPlaceholder = lc.nome === "Novo Personagem" && 
             (!lc.armas || lc.armas.length === 0) && 
             (!lc.magias || lc.magias.length === 0) &&
             (!lc.habilidades || lc.habilidades.length === 0);
 
           if (!dirtyIds.has(lc.id) && !isDefaultPlaceholder && lc.nome) {
-            if (!wasPreviouslySynced) {
-              console.log(`🛡️ [Sync] Preservando ficha local existente para upload: ${lc.nome}`);
-              dirtyIds.add(lc.id);
-            } else if (!metadata.fromCache) {
-              // Was previously synced, not edited locally, and no longer present on authoritative server response -> keep only if dirty
-              return false;
-            }
+            console.log(`🛡️ [Sync] Preservando ficha local existente para upload: ${lc.nome}`);
+            dirtyIds.add(lc.id);
           }
           return true;
         });
@@ -1716,7 +1757,10 @@ function App() {
       const chars = e?.detail?.characters;
       if (Array.isArray(chars) && chars.length > 0) {
         setState(prev => {
-          const blacklist = deletedCharsRef.current;
+          const blacklist = new Set([
+            ...Array.from(deletedCharsRef.current),
+            ...Array.from(getDeletedCharactersBlacklist())
+          ]);
           const dirtyIds = new Set(prev.dirtyCharacterIds || []);
           const valid = chars
             .filter((c: any) => c && c.id && !blacklist.has(c.id))
@@ -5021,7 +5065,7 @@ function App() {
                   >
                     <div className="px-2 pb-2 mb-2 border-b border-zinc-800/50 flex items-center justify-between">
                       <span className="text-[10px] font-black text-zinc-500 uppercase tracking-widest">Navegação</span>
-                      <span className="text-[9px] font-black text-zinc-600 uppercase tracking-tighter opacity-50">v1.15.13</span>
+                      <span className="text-[9px] font-black text-zinc-600 uppercase tracking-tighter opacity-50">v1.15.14</span>
                     </div>
 
                     <div className="grid grid-cols-1 gap-1">
@@ -5131,14 +5175,14 @@ function App() {
            <div className="flex items-center gap-2 px-3 py-1.5 bg-zinc-950/50 border border-zinc-800/80 rounded-xl">
              <span className="text-[10px] font-black text-amber-500 uppercase tracking-widest leading-none">Demons Despair</span>
              <div className="w-[1px] h-3 bg-zinc-800" />
-             <span className="text-[10px] font-black text-zinc-400 font-mono leading-none">v1.15.13</span>
-           </div>
+              <span className="text-[10px] font-black text-zinc-400 font-mono leading-none">v1.15.14</span>
+            </div>
 
-           {/* Quick Active Page Status - desktop only */}
-           <div className="hidden lg:flex items-center gap-3 px-4 py-2 bg-zinc-950/50 border border-zinc-800 rounded-2xl min-w-[140px]">
-               <div className="flex flex-col">
-                 <span className="text-[10px] font-black text-zinc-600 uppercase tracking-widest leading-none">Página Atual</span>
-                 <span className="text-[9px] font-bold text-zinc-800 uppercase tracking-tighter mt-0.5">v1.15.13</span>
+            {/* Quick Active Page Status - desktop only */}
+            <div className="hidden lg:flex items-center gap-3 px-4 py-2 bg-zinc-950/50 border border-zinc-800 rounded-2xl min-w-[140px]">
+                <div className="flex flex-col">
+                  <span className="text-[10px] font-black text-zinc-600 uppercase tracking-widest leading-none">Página Atual</span>
+                  <span className="text-[9px] font-bold text-zinc-800 uppercase tracking-tighter mt-0.5">v1.15.14</span>
               </div>
               <div className="flex items-center gap-2 ml-1">
                 <div className={cn(

@@ -884,7 +884,6 @@ export const updateTableConfig = async (campaignId: string, config: Partial<Tabl
       supabase
         .from('campaign_configs')
         .upsert({
-          id: `${campaignId}_main`,
           campaign_id: campaignId,
           config_id: 'main',
           data: mergedMain,
@@ -902,11 +901,9 @@ export const updateTableConfig = async (campaignId: string, config: Partial<Tabl
       supabase
         .from('campaign_configs')
         .upsert({
-          id: `${campaignId}_map`,
           campaign_id: campaignId,
           config_id: 'map',
           data: { mapUrl, updatedAt: nowStr },
-          mapUrl: mapUrl,
           updated_at: nowStr
         })
         .then(({ error }) => {

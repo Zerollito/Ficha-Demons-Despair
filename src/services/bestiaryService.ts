@@ -40,7 +40,6 @@ export const saveMonsterToBestiary = async (monster: BestiaryMonster) => {
       .upsert({
         id: monster.id,
         master_id: auth.currentUser.uid,
-        name: monster.name || 'Sem Nome',
         data: fullData,
         updated_at: nowIso
       });
@@ -141,8 +140,7 @@ export const subscribeToBestiary = (masterId: string, callback: (monsters: Besti
       const { data, error } = await supabase
         .from('bestiary')
         .select('data, updated_at')
-        .eq('master_id', masterId)
-        .order('name', { ascending: true });
+        .eq('master_id', masterId);
 
       if (error) {
         console.warn("[Supabase subscribeToBestiary] Info fetching:", error);
@@ -272,7 +270,6 @@ export const saveMonstersBatch = async (monsters: BestiaryMonster[]) => {
     const itemsToInsert = fullMonsters.map(full => ({
       id: full.id,
       master_id: masterId,
-      name: full.name || 'Sem Nome',
       data: full,
       updated_at: nowIso
     }));
