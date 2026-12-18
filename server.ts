@@ -498,7 +498,7 @@ async function startServer() {
             if (!res.headersSent) {
               // Resilient internal store fallback when target Supabase port is not running
               if (targetPath.startsWith('/auth/v1/health')) {
-                return res.status(503).json({ status: "offline", name: "GoTrue", version: "DemonsDespair-v1.15.15", error: "Local Supabase unavailable" });
+                return res.status(503).json({ status: "offline", name: "GoTrue", version: "DemonsDespair-v1.15.16", error: "Local Supabase unavailable" });
               }
 
               if (targetPath.startsWith('/rest/v1/characters')) {
@@ -868,7 +868,7 @@ async function startServer() {
         const timeout = setTimeout(() => controller.abort(), 2500);
         const start = Date.now();
         const headers: Record<string, string> = { 
-          "User-Agent": "DemonsDespair/1.15.15",
+          "User-Agent": "DemonsDespair/1.15.16",
           "apikey": anonKey,
           "Authorization": `Bearer ${anonKey}`
         };
@@ -1946,7 +1946,34 @@ async function startServer() {
       return res.status(400).json({ error: "campaignId e character com ID são obrigatórios." });
     }
 
-    const cleanChar = { ...character, campaignId };
+    let existingOwnerEmail = "";
+    let existingOwnerId = "";
+    try {
+      const charStore = getCharactersStore();
+      const existingChar = charStore[character.id];
+      if (existingChar) {
+        existingOwnerEmail = (existingChar.userEmail || existingChar.user_email || "").trim().toLowerCase();
+        existingOwnerId = existingChar.userId || existingChar.user_id || "";
+      }
+      if (!existingOwnerEmail) {
+        const campStore = getCampaignCharactersStore();
+        const existingCampChar = (campStore[campaignId] || []).find((c: any) => c?.id === character.id);
+        if (existingCampChar) {
+          existingOwnerEmail = (existingCampChar.userEmail || existingCampChar.user_email || "").trim().toLowerCase();
+          existingOwnerId = existingCampChar.userId || existingCampChar.user_id || "";
+        }
+      }
+    } catch (e) {}
+
+    const incomingEmail = (character.userEmail || character.user_email || "").trim().toLowerCase();
+    const preservedEmail = existingOwnerEmail || incomingEmail;
+    const preservedUserId = existingOwnerId || character.userId || character.user_id || preservedEmail || "anonymous";
+    const cleanChar = {
+      ...character,
+      campaignId,
+      ...(preservedEmail ? { userEmail: preservedEmail } : {}),
+      ...(preservedUserId && preservedUserId !== "anonymous" ? { userId: preservedUserId } : {})
+    };
 
     // 1. Save to persistent disk store
     try {
@@ -1976,27 +2003,29 @@ async function startServer() {
     // 3. Persist to Supabase using SERVICE_ROLE_KEY only if reachable
     if (await isSupabaseReachable()) {
       try {
-        const targetUserId = cleanChar.userId || cleanChar.userEmail || "anonymous";
         const userEmail = (cleanChar.userEmail || "").trim().toLowerCase();
+        const targetUserId = cleanChar.userId || userEmail || "anonymous";
 
-        // Upsert into characters table
-        await fetch(`${getTargetSupabase()}/rest/v1/characters`, {
-          method: "POST",
-          headers: {
-            apikey: SERVICE_ROLE_KEY,
-            Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
-            "Content-Type": "application/json",
-            Prefer: "resolution=merge-duplicates"
-          },
-          body: JSON.stringify({
-            id: cleanChar.id,
-            user_id: targetUserId,
-            user_email: userEmail,
-            campaign_id: campaignId,
-            data: cleanChar,
-            updated_at: new Date().toISOString()
-          })
-        });
+        // Upsert into characters table only when we have a real owner email to avoid wiping ownership
+        if (userEmail) {
+          await fetch(`${getTargetSupabase()}/rest/v1/characters`, {
+            method: "POST",
+            headers: {
+              apikey: SERVICE_ROLE_KEY,
+              Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
+              "Content-Type": "application/json",
+              Prefer: "resolution=merge-duplicates"
+            },
+            body: JSON.stringify({
+              id: cleanChar.id,
+              user_id: targetUserId,
+              user_email: userEmail,
+              campaign_id: campaignId,
+              data: cleanChar,
+              updated_at: new Date().toISOString()
+            })
+          });
+        }
 
         // Update campaign row data to include this character in playerCharacters list
         const campGetRes = await fetch(`${getTargetSupabase()}/rest/v1/campaigns?id=eq.${encodeURIComponent(campaignId)}&select=*`, {
@@ -2218,7 +2247,7 @@ async function startServer() {
 
     if (cleanEmail) {
       list = list.filter((c: any) => {
-        const cEmail = (c.userEmail || c.user_email || c.userId || "").trim().toLowerCase();
+        const cEmail = (c.userEmail || c.user_email || "").trim().toLowerCase();
         return cEmail === cleanEmail;
       });
     }
@@ -2262,11 +2291,19 @@ async function startServer() {
         }
       }
 
-      const cleanEmail = (c.userEmail || c.user_email || "").trim().toLowerCase();
+      const existing = store[c.id];
+      const existingEmail = existing ? (existing.userEmail || existing.user_email || "").trim().toLowerCase() : "";
+      const incomingEmail = (c.userEmail || c.user_email || "").trim().toLowerCase();
+      const allowOwnerChange = Boolean(req.body?.allowOwnerChange);
+      const preservedEmail = (existingEmail && !allowOwnerChange) ? existingEmail : (incomingEmail || existingEmail);
+      const preservedUserId = (existing && existingEmail && !allowOwnerChange && (existing.userId || existing.user_id))
+        ? (existing.userId || existing.user_id)
+        : (c.userId || c.user_id || preservedEmail);
       const nowIso = c.updatedAt || c.updated_at || new Date().toISOString();
       const updated = {
         ...c,
-        userEmail: cleanEmail || c.userEmail,
+        ...(preservedEmail ? { userEmail: preservedEmail } : {}),
+        ...(preservedUserId ? { userId: preservedUserId } : {}),
         updatedAt: nowIso,
         updated_at: nowIso
       };
@@ -2365,16 +2402,34 @@ async function startServer() {
         continue;
       }
 
+      const incomingEmail = (char.userEmail || char.user_email || "").trim().toLowerCase();
+      // Never allow one account's sync to claim or overwrite another player's character
+      if (incomingEmail && incomingEmail !== cleanEmail) {
+        continue;
+      }
+
       const existing = store[char.id];
       if (!existing) {
+        // Do not claim unowned campaign characters via bulk sync
+        if (!incomingEmail && char.campaignId) {
+          continue;
+        }
         const iso = char.updatedAt || char.updated_at || new Date().toISOString();
         store[char.id] = {
           ...char,
-          userEmail: cleanEmail,
+          userEmail: incomingEmail || cleanEmail,
           updatedAt: iso,
           updated_at: iso
         };
       } else {
+        const existingEmail = (existing.userEmail || existing.user_email || "").trim().toLowerCase();
+        // Protect existing owner from cross-account reassignment
+        if (existingEmail && existingEmail !== cleanEmail) {
+          continue;
+        }
+        if (!incomingEmail && !existingEmail && (char.campaignId || existing.campaignId)) {
+          continue;
+        }
         // Compare updatedAt/updated_at timestamps cleanly without inventing Date.now() for undated stale client records
         const existingTime = getEntityTimestampMs(existing);
         const incomingTime = getEntityTimestampMs(char);
@@ -2383,7 +2438,7 @@ async function startServer() {
           store[char.id] = {
             ...existing,
             ...char,
-            userEmail: cleanEmail,
+            userEmail: existingEmail || incomingEmail || cleanEmail,
             updatedAt: iso,
             updated_at: iso
           };
@@ -2422,15 +2477,19 @@ async function startServer() {
               if (!r?.id || deletedStore[r.id]) return;
               const rData = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {});
               const iso = rData.updatedAt || r.updated_at || rData.updated_at || new Date().toISOString();
+              const rowEmail = (r.user_email || rData.userEmail || "").trim().toLowerCase();
+              if (rowEmail && rowEmail !== cleanEmail) return;
               const charObj = {
                 ...r,
                 ...rData,
                 id: r.id,
-                userEmail: cleanEmail,
+                userEmail: rowEmail || cleanEmail,
                 updatedAt: iso,
                 updated_at: iso
               };
               const existing = store[r.id];
+              const existingEmail = existing ? (existing.userEmail || existing.user_email || "").trim().toLowerCase() : "";
+              if (existingEmail && existingEmail !== cleanEmail) return;
               if (!existing || getEntityTimestampMs(charObj) > getEntityTimestampMs(existing)) {
                 store[r.id] = charObj;
               }
@@ -2441,7 +2500,7 @@ async function startServer() {
         // Also push all current user characters from store to Supabase Local
         const userStoreChars = Object.values(store).filter((c: any) => {
           if (!c || !c.id || deletedStore[c.id]) return false;
-          const cEmail = (c.userEmail || c.user_email || c.userId || "").trim().toLowerCase();
+          const cEmail = (c.userEmail || c.user_email || "").trim().toLowerCase();
           return cEmail === cleanEmail;
         });
 

@@ -471,6 +471,9 @@ export const rescueAllLocalCharacters = (): any[] => {
 
     if (!isCharacter) return;
 
+    // Ignorar inimigos gerados no VTT ou monstros
+    if (clean.isVttGenerated || clean.isEnemy || clean.etnia === 'Monstro') return;
+
     const currentScore = calculateRichness(clean);
     const existing = foundMap.get(id);
 
@@ -509,11 +512,36 @@ export const rescueAllLocalCharacters = (): any[] => {
     }
   } catch (e) {}
 
-  // 4. Varredura profunda em TODAS as chaves de localStorage sem exceção
+  // Determinar email ativo para nunca misturar caches privados de outras contas
+  let activeAccountEmail = '';
+  try {
+    const authKeys = Object.keys(localStorage).filter(k => k.includes('auth-token') || k === 'supabase_current_user');
+    for (const ak of authKeys) {
+      const raw = localStorage.getItem(ak);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      const em = (parsed?.email || parsed?.user?.email || parsed?.currentSession?.user?.email || '').trim().toLowerCase();
+      if (em) {
+        activeAccountEmail = em;
+        break;
+      }
+    }
+  } catch (e) {}
+
+  // 4. Varredura em chaves seguras de localStorage (ignorando campanhas, tokens VTT e contas de terceiros)
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
       if (!key) continue;
+      if (
+        key.startsWith('campaign_characters_') ||
+        key.startsWith('vtt_tokens_') ||
+        key.startsWith('supabase_table_campaigns') ||
+        key.startsWith('supabase_table_vtt_') ||
+        (key.startsWith('rpg_chars_account_') && (!activeAccountEmail || key !== `rpg_chars_account_${activeAccountEmail}`))
+      ) {
+        continue;
+      }
       
       try {
         const val = localStorage.getItem(key);
@@ -1467,12 +1495,13 @@ export const forceSyncAndRestoreByEmail = async (
         })();
 
         for (const c of srvData.characters) {
-          if (c && c.id && !seenCharIds.has(c.id) && !blacklist.has(c.id)) {
+          const cEmail = (c?.userEmail || c?.user_email || '').trim().toLowerCase();
+          if (c && c.id && cEmail === activeEmail && !seenCharIds.has(c.id) && !blacklist.has(c.id)) {
             seenCharIds.add(c.id);
             restoredCharacters.push({
               ...c,
-              userId: activeUserId || activeEmail,
-              userEmail: activeEmail,
+              userId: c.userId || activeUserId || activeEmail,
+              userEmail: cEmail,
               isRemoteSynced: true
             });
             countCloud++;

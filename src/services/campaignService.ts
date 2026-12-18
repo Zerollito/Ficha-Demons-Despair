@@ -689,18 +689,20 @@ export const linkCharacterToCampaign = async (campaignId: string, character: Cha
 
   // 3. Atualizar no banco Supabase
   try {
-    const userEmail = (linkedChar.userEmail || auth.currentUser?.email || "").trim().toLowerCase();
-
-    await supabase
-      .from(CHARACTERS_TABLE)
-      .upsert({
-        id: linkedChar.id,
-        user_id: userEmail,
-        user_email: userEmail,
-        campaign_id: campaignId,
-        data: linkedChar,
-        updated_at: new Date().toISOString()
-      });
+    const explicitEmail = (linkedChar.userEmail || (linkedChar as any).user_email || "").trim().toLowerCase();
+    const userEmail = explicitEmail || (auth.currentUser?.email || "").trim().toLowerCase();
+    if (userEmail) {
+      await supabase
+        .from(CHARACTERS_TABLE)
+        .upsert({
+          id: linkedChar.id,
+          user_id: linkedChar.userId || userEmail,
+          user_email: userEmail,
+          campaign_id: campaignId,
+          data: { ...linkedChar, userEmail },
+          updated_at: new Date().toISOString()
+        });
+    }
   } catch (err) {
     console.warn("[linkCharacterToCampaign] Supabase direct upsert warning:", err);
   }

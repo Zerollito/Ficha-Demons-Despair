@@ -233,7 +233,9 @@ export const isCharacterOwnedByCurrentUser = (char: Character, currentUser: any 
   if (currentUser && currentUser.email) {
     const userEmail = (currentUser.email || '').trim().toLowerCase();
     const isSameEmail = Boolean(userEmail && charEmail && userEmail === charEmail);
-    return isSameEmail || isGuestEmail;
+    // Apenas adota ficha guest se NÃO estiver vinculada a nenhuma campanha nem sincronizada remotamente
+    const isAdoptableLocalGuest = !char.campaignId && !char.isRemoteSynced && charEmail.startsWith('guest_');
+    return isSameEmail || isAdoptableLocalGuest;
   }
 
   // Se o usuário NÃO está logado (!currentUser):
@@ -1395,13 +1397,13 @@ function App() {
         const isBlacklisted = (id?: string) => !id || deletedCharsRef.current.has(id) || persistedBlacklist.has(id);
         const restoredDirtyIds = new Set(prev.dirtyCharacterIds || []);
 
-        // Filter and adopt only characters that belong to this account or are genuinely unowned guests
+        // Filter and adopt only characters that belong to this account or are genuinely unowned non-campaign guests
         const userCharacters = prev.characters.filter(char => {
           return !isBlacklisted(char.id) && isCharacterOwnedByCurrentUser(char, user);
         }).map(char => {
           const charEmailLower = (char.userEmail || '').trim().toLowerCase();
-          const isUnownedGuest = !charEmailLower || charEmailLower.startsWith('guest_');
-          if (isUnownedGuest) {
+          const isAdoptableGuest = !char.campaignId && !char.isRemoteSynced && (!charEmailLower || charEmailLower.startsWith('guest_'));
+          if (isAdoptableGuest) {
             if (char.nome && char.nome !== 'Novo Personagem') {
               restoredDirtyIds.add(char.id);
             }
@@ -1424,7 +1426,11 @@ function App() {
               if (Array.isArray(parsed) && parsed.length > 0) {
                 const validRestored = parsed
                   .map(sanitizeCharacter)
-                  .filter(c => !isBlacklisted(c.id));
+                  .filter(c => {
+                    if (isBlacklisted(c.id)) return false;
+                    const cEmail = (c.userEmail || (c as any).user_email || '').trim().toLowerCase();
+                    return cEmail === userEmailLower || (!cEmail && !c.campaignId);
+                  });
                 if (validRestored.length > 0) {
                   console.log(`⚡ [Account Restore] Restauradas ${validRestored.length} fichas do cache da conta: ${userEmailLower}`);
                   finalChars = validRestored.map(c => {
@@ -1449,23 +1455,20 @@ function App() {
           const ownRescued = rescued.filter(c => {
             if (isBlacklisted(c.id)) return false;
             const cEmail = (c.userEmail || c.user_email || c.email || '').trim().toLowerCase();
-            const isSameEmail = Boolean(userEmailLower && cEmail && userEmailLower === cEmail);
-            const isUnownedGuest = !cEmail || cEmail.startsWith('guest_');
-            return isSameEmail || isUnownedGuest;
+            return Boolean(userEmailLower && cEmail && userEmailLower === cEmail);
           });
 
           if (ownRescued.length > 0) {
             console.log(`⚡ [Rescue on Login] Resgatadas ${ownRescued.length} fichas do usuário!`);
             finalChars = ownRescued.map(c => {
               const cEmail = (c.userEmail || c.user_email || c.email || '').trim().toLowerCase();
-              const isUnownedGuest = !cEmail || cEmail.startsWith('guest_');
               const sanitized = sanitizeCharacter(c);
               if (sanitized.nome && sanitized.nome !== 'Novo Personagem') {
                 restoredDirtyIds.add(sanitized.id);
               }
               return {
                 ...sanitized,
-                userEmail: isUnownedGuest ? userEmailLower : (cEmail || userEmailLower),
+                userEmail: cEmail,
                 updatedAt: sanitized.updatedAt || new Date().toISOString()
               };
             });
@@ -1565,8 +1568,8 @@ function App() {
       const localOwnChars = (state.characters || []).filter(c => {
         if (!c || !c.id || initialBlacklist.has(c.id)) return false;
         if (c.nome === "Novo Personagem" && (!c.armas || c.armas.length === 0) && (!c.magias || c.magias.length === 0)) return false;
-        const cEmail = (c.userEmail || "").trim().toLowerCase();
-        return !cEmail || cEmail === userEmailLower;
+        const cEmail = (c.userEmail || (c as any).user_email || "").trim().toLowerCase();
+        return Boolean(cEmail && cEmail === userEmailLower);
       });
 
       // Sincronização mestre com backend persistente (PC <-> Mobile)
@@ -1590,7 +1593,11 @@ function App() {
             ...Array.from(getDeletedCharactersBlacklist())
           ]);
           const valid = data.characters
-            .filter((c: any) => c && c.id && !blacklist.has(c.id))
+            .filter((c: any) => {
+              if (!c || !c.id || blacklist.has(c.id)) return false;
+              const cEmail = (c.userEmail || c.user_email || "").trim().toLowerCase();
+              return !cEmail || cEmail === userEmailLower;
+            })
             .map((c: any) => ({ ...sanitizeCharacter(c), isRemoteSynced: true }));
 
           setState(prev => {
@@ -1644,8 +1651,13 @@ function App() {
         ...Array.from(deletedCharsRef.current),
         ...Array.from(getDeletedCharactersBlacklist())
       ]);
+      const userEmailFilter = (user.email || '').trim().toLowerCase();
       const sanitizedFireChars = fireChars
-        .filter(fc => !subBlacklist.has(fc.id))
+        .filter(fc => {
+          if (subBlacklist.has(fc.id)) return false;
+          const fcEmail = (fc.userEmail || (fc as any).user_email || '').trim().toLowerCase();
+          return !fcEmail || !userEmailFilter || fcEmail === userEmailFilter;
+        })
         .map(fc => ({ ...sanitizeCharacter(fc), isRemoteSynced: true }));
 
       setState(prev => {
@@ -1672,7 +1684,7 @@ function App() {
           const localMatch = localCharacters.find(lc => lc.id === fChar.id);
           const activeFChar = {
             ...fChar,
-            userEmail: userEmailLower || fChar.userEmail || ""
+            userEmail: fChar.userEmail || userEmailLower || ""
           };
 
           if (localMatch) {
@@ -1707,8 +1719,8 @@ function App() {
           const isRemote = sanitizedFireChars.some(fc => fc.id === lc.id);
           if (isRemote || blacklist.has(lc.id)) return false;
 
-          const lcEmail = (lc.userEmail || '').trim().toLowerCase();
-          const isOwn = lcEmail === userEmailLower || !lcEmail;
+          const lcEmail = (lc.userEmail || (lc as any).user_email || '').trim().toLowerCase();
+          const isOwn = Boolean(lcEmail && userEmailLower && lcEmail === userEmailLower);
 
           if (!isOwn) {
             return true;
@@ -1731,12 +1743,16 @@ function App() {
         const hasRealCharacters = finalCharacters.some(c => c.nome && c.nome !== 'Novo Personagem');
         if (!hasRealCharacters && metadata.fromCache) {
           const rescued = rescueAllLocalCharacters();
-          const validRescued = rescued.filter(r => r.nome && r.nome !== 'Novo Personagem' && !blacklist.has(r.id));
+          const validRescued = rescued.filter(r => {
+            if (!r.nome || r.nome === 'Novo Personagem' || blacklist.has(r.id)) return false;
+            const rEmail = (r.userEmail || r.user_email || r.email || '').trim().toLowerCase();
+            return Boolean(userEmailLower && rEmail && rEmail === userEmailLower);
+          });
           if (validRescued.length > 0) {
             console.log(`🛡️ [Auto-Rescue] Restaurando automaticamente ${validRescued.length} fichas do cache local.`);
             finalCharacters = validRescued.map(r => ({
               ...sanitizeCharacter(r),
-              userEmail: userEmailLower || r.userEmail || ""
+              userEmail: (r.userEmail || r.user_email || r.email || '').trim().toLowerCase()
             }));
             finalCharacters.forEach(c => dirtyIds.add(c.id));
           }
@@ -1762,8 +1778,13 @@ function App() {
             ...Array.from(getDeletedCharactersBlacklist())
           ]);
           const dirtyIds = new Set(prev.dirtyCharacterIds || []);
+          const userEmailLower = (user.email || '').trim().toLowerCase();
           const valid = chars
-            .filter((c: any) => c && c.id && !blacklist.has(c.id))
+            .filter((c: any) => {
+              if (!c || !c.id || blacklist.has(c.id)) return false;
+              const cEmail = (c.userEmail || c.user_email || '').trim().toLowerCase();
+              return !cEmail || !userEmailLower || cEmail === userEmailLower;
+            })
             .map((c: any) => ({ ...sanitizeCharacter(c), isRemoteSynced: true }));
           if (valid.length === 0) return prev;
 
@@ -1968,7 +1989,12 @@ function App() {
             const existingStr = JSON.stringify({ ...existing, dirty: undefined });
             const incomingStr = JSON.stringify({ ...cc, dirty: undefined });
             if (existingStr !== incomingStr) {
-              charMap.set(cc.id, { ...existing, ...cc });
+              const preservedEmail = cc.userEmail || existing.userEmail || "";
+              charMap.set(cc.id, {
+                ...existing,
+                ...cc,
+                ...(preservedEmail ? { userEmail: preservedEmail } : {})
+              });
               changed = true;
             }
           }
@@ -2030,9 +2056,8 @@ function App() {
     }
   };
 
-  // Lista de personagens visíveis e permitidos para a conta atual (ou guest se deslogado)
-  // Inclui as fichas próprias E, se for Mestre, as fichas dos jogadores vinculadas às suas mesas!
-  // Inimigos gerados no VTT e tokens de monstros adicionados NÃO entram na Biblioteca do Mestre.
+  // Lista de personagens da Biblioteca do usuário atual (estritamente fichas próprias ou guest se deslogado).
+  // Fichas de outros jogadores continuam acessíveis para o Mestre no VTT (vttAvailableCharacters) e no Painel do Mestre (campaignCharacters).
   const visibleCharacters = useMemo(() => {
     const isVttEnemy = (c: Character) => Boolean(c.isVttGenerated || (c as any).isEnemy || c.etnia === 'Monstro');
 
@@ -2049,36 +2074,18 @@ function App() {
     }
 
     const userEmailLower = (user.email || '').trim().toLowerCase();
-    
-    // IDs de todas as campanhas em que o usuário atual é o MESTRE
-    const masterCampIds = new Set<string>();
-    masterCampaigns.forEach(c => masterCampIds.add(c.id));
-    campaigns.forEach(c => {
-      if ((c.masterEmail && c.masterEmail.toLowerCase() === userEmailLower) || (c.masterId && c.masterId === user.uid)) {
-        masterCampIds.add(c.id);
-      }
-    });
-
     const charMap = new Map<string, Character>();
 
-    // 1. Fichas próprias do usuário ou fichas de campanhas onde o usuário é Mestre
+    // Apenas fichas pertencentes ao próprio usuário logado
     state.characters.forEach(c => {
       if (!c || !c.id || deletedCharsRef.current.has(c.id) || isVttEnemy(c)) return;
-      if (isCharacterOwnedByCurrentUser(c, user)) {
+      const cEmail = (c.userEmail || (c as any).user_email || '').trim().toLowerCase();
+      if (userEmailLower && cEmail === userEmailLower) {
         charMap.set(c.id, c);
-      } else if (c.campaignId && masterCampIds.has(c.campaignId)) {
+      } else if (isCharacterOwnedByCurrentUser(c, user)) {
         charMap.set(c.id, c);
       }
     });
-
-    // 2. Fichas carregadas da campanha ativa (se for mestre da campanha ativa)
-    if (activeCampaignId && masterCampIds.has(activeCampaignId)) {
-      campaignCharacters.forEach(c => {
-        if (c && c.id && !deletedCharsRef.current.has(c.id) && !isVttEnemy(c)) {
-          charMap.set(c.id, c);
-        }
-      });
-    }
 
     return Array.from(charMap.values()).sort((a, b) => {
       const nameA = (a.nome || '').trim().toLowerCase();
@@ -2086,7 +2093,7 @@ function App() {
       if (nameA !== nameB) return nameA.localeCompare(nameB);
       return (a.id || '').localeCompare(b.id || '');
     });
-  }, [state.characters, user, masterCampaigns, campaigns, activeCampaignId, campaignCharacters]);
+  }, [state.characters, user]);
 
   const activeChar = useMemo(() => {
     if (tocaEditingCreatureId) {
@@ -2551,18 +2558,19 @@ function App() {
       const userEmailLower = user.email?.toLowerCase();
       const isMasterOfCampaign = activeCampaignId && campaigns.some(c => c.id === activeCampaignId && ((c.masterEmail && c.masterEmail.toLowerCase() === userEmailLower) || c.masterId === user.uid));
 
-      // 1. Filtrar e fazer upload apenas das fichas que pertencem a nós ou que somos o mestre da campanha ativa
+      // 1. Filtrar e fazer upload apenas das fichas que pertencem a nós ou fichas de campanha COM dono definido (nunca roubar dono)
       const allowedCharacters = state.characters.filter(char => {
         const charEmailLower = (char.userEmail || "").trim().toLowerCase();
-        const isOwn = charEmailLower === userEmailLower || !charEmailLower;
-        const isCampaignNPC = isMasterOfCampaign && char.campaignId === activeCampaignId;
-        return isOwn || isCampaignNPC;
+        const isOwn = Boolean(charEmailLower && charEmailLower === userEmailLower);
+        const isOwnUnlinked = !charEmailLower && !char.campaignId;
+        const isCampaignCharWithOwner = Boolean(isMasterOfCampaign && char.campaignId === activeCampaignId && charEmailLower);
+        return isOwn || isOwnUnlinked || isCampaignCharWithOwner;
       });
 
       const uploadPromises = allowedCharacters.map(char => {
         const charToSave = { 
           ...char, 
-          userEmail: char.userEmail || user.email || ""
+          userEmail: char.userEmail || (!char.campaignId ? (user.email || "") : "")
         };
         return saveCharacterToFirestore(charToSave);
       });
@@ -3966,9 +3974,10 @@ function App() {
       const charToUpdate = characters[charIndex];
       const updates = typeof updatesOrFn === 'function' ? updatesOrFn(charToUpdate) : updatesOrFn;
       
-      // Auto-assign userEmail if logged in and missing
+      // Auto-assign userEmail only for personal unlinked sheets without an owner (never hijack campaign sheets)
       const currentUser = auth.currentUser;
-      if (currentUser && currentUser.email && !charToUpdate.userEmail && !(updates as any).userEmail) {
+      const isVttEnemyChar = Boolean(charToUpdate.isVttGenerated || (charToUpdate as any).isEnemy || charToUpdate.etnia === 'Monstro');
+      if (currentUser && currentUser.email && !charToUpdate.userEmail && !charToUpdate.campaignId && !isVttEnemyChar && !(updates as any).userEmail) {
         (updates as any).userEmail = currentUser.email.trim().toLowerCase();
       }
 
@@ -4097,8 +4106,8 @@ function App() {
       if (dirtyIds.has(char.id)) {
         const userEmailLower = (user.email || "").trim().toLowerCase();
         const charEmailLower = (char.userEmail || "").trim().toLowerCase();
-        const isMasterOfCharCampaign = Boolean(char.campaignId && campaigns.some(c => c.id === char.campaignId && (c.masterEmail && c.masterEmail.trim().toLowerCase() === userEmailLower)));
-        const isOwn = (charEmailLower && charEmailLower === userEmailLower) || !charEmailLower || isMasterOfCharCampaign;
+        const isMasterOfCharCampaign = Boolean(char.campaignId && charEmailLower && campaigns.some(c => c.id === char.campaignId && (c.masterEmail && c.masterEmail.trim().toLowerCase() === userEmailLower)));
+        const isOwn = Boolean(charEmailLower && charEmailLower === userEmailLower) || (!charEmailLower && !char.campaignId) || isMasterOfCharCampaign;
         
         if (!isOwn) {
           // Se não é nossa ficha (e.g. criatura do mestre na campanha ou ficha de outro jogador),
@@ -5065,7 +5074,7 @@ function App() {
                   >
                     <div className="px-2 pb-2 mb-2 border-b border-zinc-800/50 flex items-center justify-between">
                       <span className="text-[10px] font-black text-zinc-500 uppercase tracking-widest">Navegação</span>
-                      <span className="text-[9px] font-black text-zinc-600 uppercase tracking-tighter opacity-50">v1.15.14</span>
+                      <span className="text-[9px] font-black text-zinc-600 uppercase tracking-tighter opacity-50">v1.15.16</span>
                     </div>
 
                     <div className="grid grid-cols-1 gap-1">
@@ -5175,14 +5184,14 @@ function App() {
            <div className="flex items-center gap-2 px-3 py-1.5 bg-zinc-950/50 border border-zinc-800/80 rounded-xl">
              <span className="text-[10px] font-black text-amber-500 uppercase tracking-widest leading-none">Demons Despair</span>
              <div className="w-[1px] h-3 bg-zinc-800" />
-              <span className="text-[10px] font-black text-zinc-400 font-mono leading-none">v1.15.14</span>
+              <span className="text-[10px] font-black text-zinc-400 font-mono leading-none">v1.15.16</span>
             </div>
 
             {/* Quick Active Page Status - desktop only */}
             <div className="hidden lg:flex items-center gap-3 px-4 py-2 bg-zinc-950/50 border border-zinc-800 rounded-2xl min-w-[140px]">
                 <div className="flex flex-col">
                   <span className="text-[10px] font-black text-zinc-600 uppercase tracking-widest leading-none">Página Atual</span>
-                  <span className="text-[9px] font-bold text-zinc-800 uppercase tracking-tighter mt-0.5">v1.15.14</span>
+                  <span className="text-[9px] font-bold text-zinc-800 uppercase tracking-tighter mt-0.5">v1.15.16</span>
               </div>
               <div className="flex items-center gap-2 ml-1">
                 <div className={cn(

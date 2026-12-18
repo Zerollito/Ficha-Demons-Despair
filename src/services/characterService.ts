@@ -166,9 +166,10 @@ export const saveCharacterToSupabase = async (character: Character, options?: { 
     }
   }
 
-  const userEmail = (character.userEmail || auth.currentUser?.email || "").trim().toLowerCase();
+  const explicitCharEmail = (character.userEmail || (character as any).user_email || "").trim().toLowerCase();
+  const userEmail = explicitCharEmail || (!character.campaignId ? (auth.currentUser?.email || "").trim().toLowerCase() : "");
   if (!userEmail) {
-    console.warn("⚠️ [Supabase] Tentativa de salvar ficha sem email associado.");
+    console.warn(`⚠️ [Supabase] Ficha ${character.nome || character.id} sem email de proprietário definido (campanha: ${character.campaignId || "nenhuma"}). Salvamento ignorado para não sobrescrever dono.`);
     return;
   }
 
@@ -428,7 +429,10 @@ export const subscribeToUserCharacters = (
           ...charData,
           ...(mergedTs ? { updatedAt: mergedTs, updated_at: mergedTs } : {})
         } as Character;
-        char.userEmail = (docData.user_email || char.userEmail || cleanEmail).trim().toLowerCase();
+        const docEmail = (docData.user_email || char.userEmail || "").trim().toLowerCase();
+        // Estrito: nunca atribuir fichas de outro jogador ao email logado
+        if (docEmail && docEmail !== cleanEmail) return;
+        char.userEmail = docEmail || cleanEmail;
 
         if (char.id && !blacklist.has(char.id) && (char.nome !== undefined || (char as any).atributos !== undefined)) {
           characters.push(char);
@@ -449,6 +453,7 @@ export const subscribeToUserCharacters = (
       if (!isFromCache && hasLoadedServer && characters.length > 0) {
         const toPush = characters.filter(sc => {
           if (blacklist.has(sc.id)) return false;
+          if ((sc.userEmail || '').trim().toLowerCase() !== cleanEmail) return false;
           if (sc.nome === "Novo Personagem" && (!sc.armas || sc.armas.length === 0)) return false;
           const srv = serverChars.find(s => s.id === sc.id);
           if (!srv) return true;
