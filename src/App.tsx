@@ -2071,8 +2071,8 @@ function App() {
       }
     });
 
-    // 2. Fichas carregadas da campanha ativa (se for mestre da campanha ou se houver fichas na campanha)
-    if (activeCampaignId && (masterCampIds.has(activeCampaignId) || campaigns.some(c => c.id === activeCampaignId && c.masterEmail?.toLowerCase() === userEmailLower))) {
+    // 2. Fichas carregadas da campanha ativa (se for mestre da campanha ativa)
+    if (activeCampaignId && masterCampIds.has(activeCampaignId)) {
       campaignCharacters.forEach(c => {
         if (c && c.id && !deletedCharsRef.current.has(c.id) && !isVttEnemy(c)) {
           charMap.set(c.id, c);
