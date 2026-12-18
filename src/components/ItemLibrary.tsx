@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Search, Plus, Package, Trash2, X, Sword, Shield, Zap, Target, 
@@ -13,6 +13,12 @@ import { WeaponProperties } from './ui/WeaponProperties';
 import { ArmorProperties } from './ui/ArmorProperties';
 import { CatalystProperties, AmmunitionProperties } from './TocaManager';
 import { getItemPeso } from '../rules/inventoryRules';
+import {
+  saveItemToLibrary,
+  deleteItemFromLibrary,
+  syncCustomItemsLibrary,
+  fetchCustomItemsLibrary
+} from '../services/itemLibraryService';
 
 interface ItemLibraryProps {
   characters: Character[];
@@ -60,6 +66,9 @@ export const ItemLibrary: React.FC<ItemLibraryProps> = ({
     setCollapsedSections(prev => ({ ...prev, [cat]: !prev[cat] }));
   };
 
+  const saveTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const deletedLocalIdsRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
     try {
       localStorage.setItem('demons_despair_custom_items', JSON.stringify(customItems));
@@ -67,6 +76,46 @@ export const ItemLibrary: React.FC<ItemLibraryProps> = ({
       console.error("Erro ao salvar itens personalizados", e);
     }
   }, [customItems]);
+
+  useEffect(() => {
+    const email = (user?.email || '').trim().toLowerCase();
+    if (!email) return;
+
+    let active = true;
+    syncCustomItemsLibrary(email, customItems).then(({ items, deletedIds }) => {
+      if (!active) return;
+      deletedIds.forEach(id => deletedLocalIdsRef.current.add(id));
+      setCustomItems(items);
+    }).catch(() => {});
+
+    const interval = setInterval(() => {
+      if (!active) return;
+      fetchCustomItemsLibrary(email).then(serverItems => {
+        if (!active || !serverItems) return;
+        setCustomItems(prev => {
+          const pendingIds = new Set(Object.keys(saveTimersRef.current));
+          const mergedMap = new Map<string, Item>();
+          serverItems.forEach(it => {
+            if (!deletedLocalIdsRef.current.has(it.id)) {
+              mergedMap.set(it.id, it);
+            }
+          });
+          prev.forEach(it => {
+            if (pendingIds.has(it.id)) {
+              mergedMap.set(it.id, it);
+            }
+          });
+          const next = Array.from(mergedMap.values());
+          return JSON.stringify(next) === JSON.stringify(prev) ? prev : next;
+        });
+      }).catch(() => {});
+    }, 4000);
+
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [user?.email]);
 
   useEffect(() => {
     if (activeCharId) {
@@ -174,18 +223,43 @@ export const ItemLibrary: React.FC<ItemLibraryProps> = ({
       potencial: 0,
       municaoTotal: 0,
       municaoCarregada: 0,
-    };
+      updatedAt: new Date().toISOString()
+    } as any;
     setCustomItems(prev => [created, ...prev]);
+    saveItemToLibrary(created, user?.email).catch(() => {});
     showToast?.("Item criado na biblioteca!", "success");
   };
 
   const handleDeleteCustomItem = (id: string) => {
+    if (saveTimersRef.current[id]) {
+      clearTimeout(saveTimersRef.current[id]);
+      delete saveTimersRef.current[id];
+    }
+    deletedLocalIdsRef.current.add(id);
     setCustomItems(prev => prev.filter(i => i.id !== id));
+    deleteItemFromLibrary(id, user?.email).catch(() => {});
     showToast?.("Item personalizado removido.", "info");
   };
 
   const updateCustomItem = (id: string, updates: any) => {
-    setCustomItems(prev => prev.map(it => it.id === id ? { ...it, ...updates } : it));
+    const nowIso = new Date().toISOString();
+    let updatedRef: Item | null = null;
+    setCustomItems(prev => prev.map(it => {
+      if (it.id === id) {
+        updatedRef = { ...it, ...updates, updatedAt: nowIso };
+        return updatedRef;
+      }
+      return it;
+    }));
+    if (saveTimersRef.current[id]) {
+      clearTimeout(saveTimersRef.current[id]);
+    }
+    saveTimersRef.current[id] = setTimeout(() => {
+      delete saveTimersRef.current[id];
+      if (updatedRef && !deletedLocalIdsRef.current.has(id)) {
+        saveItemToLibrary(updatedRef, user?.email).catch(() => {});
+      }
+    }, 500);
   };
 
   const categories = [

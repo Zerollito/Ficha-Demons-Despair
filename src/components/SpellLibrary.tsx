@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Search, Plus, Wand2, Zap, Trash2, X, Droplet, Sparkles, Flame, Skull
@@ -6,6 +6,12 @@ import {
 import { Character, Spell } from '../types';
 import { SpellData, SPELLS_LIBRARY } from '../data/spells';
 import { cn } from '../lib/utils';
+import {
+  saveSpellToLibrary,
+  deleteSpellFromLibrary,
+  syncCustomSpellsLibrary,
+  fetchCustomSpellsLibrary
+} from '../services/spellLibraryService';
 
 interface SpellLibraryProps {
   characters: Character[];
@@ -55,6 +61,8 @@ export const SpellLibrary: React.FC<SpellLibraryProps> = ({
     aoeColor: 'blue'
   });
 
+  const deletedLocalIdsRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
     try {
       localStorage.setItem('demons_despair_custom_spells', JSON.stringify(customSpells));
@@ -62,6 +70,34 @@ export const SpellLibrary: React.FC<SpellLibraryProps> = ({
       console.error("Erro ao salvar magias personalizadas", e);
     }
   }, [customSpells]);
+
+  useEffect(() => {
+    const email = (user?.email || '').trim().toLowerCase();
+    if (!email) return;
+
+    let active = true;
+    syncCustomSpellsLibrary(email, customSpells).then(({ spells, deletedIds }) => {
+      if (!active) return;
+      deletedIds.forEach(id => deletedLocalIdsRef.current.add(id));
+      setCustomSpells(spells);
+    }).catch(() => {});
+
+    const interval = setInterval(() => {
+      if (!active) return;
+      fetchCustomSpellsLibrary(email).then(serverSpells => {
+        if (!active || !serverSpells) return;
+        setCustomSpells(prev => {
+          const filtered = serverSpells.filter(sp => !deletedLocalIdsRef.current.has(sp.id));
+          return JSON.stringify(filtered) === JSON.stringify(prev) ? prev : filtered;
+        });
+      }).catch(() => {});
+    }, 4000);
+
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [user?.email]);
 
   useEffect(() => {
     if (activeCharId) {
@@ -146,9 +182,11 @@ export const SpellLibrary: React.FC<SpellLibraryProps> = ({
       aoeWidth: newSpell.hasAoE ? Number(newSpell.aoeWidth) || 3 : undefined,
       aoeHeight: newSpell.hasAoE ? Number(newSpell.aoeHeight) || 3 : undefined,
       aoeColor: newSpell.hasAoE ? newSpell.aoeColor || 'blue' : undefined,
-    };
+      updatedAt: new Date().toISOString()
+    } as any;
 
     setCustomSpells(prev => [created, ...prev]);
+    saveSpellToLibrary(created, user?.email).catch(() => {});
     showToast?.(`Magia "${created.nome}" criada com sucesso!`, "success");
     setIsCreateModalOpen(false);
     setNewSpell({
@@ -168,7 +206,9 @@ export const SpellLibrary: React.FC<SpellLibraryProps> = ({
   };
 
   const handleDeleteCustomSpell = (id: string) => {
+    deletedLocalIdsRef.current.add(id);
     setCustomSpells(prev => prev.filter(s => s.id !== id));
+    deleteSpellFromLibrary(id, user?.email).catch(() => {});
     showToast?.("Magia personalizada removida.", "info");
   };
 

@@ -141,6 +141,81 @@ async function startServer() {
     }
   }
 
+  // Tombstone store for deleted characters so deletions propagate across devices and never resurrect
+  const DELETED_CHARACTERS_STORE_PATH = path.join(process.cwd(), "data", "deleted_characters_store.json");
+
+  function getDeletedCharactersStore(): Record<string, { id: string; deletedAt: string; email?: string }> {
+    try {
+      if (fs.existsSync(DELETED_CHARACTERS_STORE_PATH)) {
+        const raw = fs.readFileSync(DELETED_CHARACTERS_STORE_PATH, "utf-8");
+        return JSON.parse(raw) || {};
+      }
+    } catch (e) {
+      console.error("[DeletedCharactersStore] Read error:", e);
+    }
+    return {};
+  }
+
+  function saveDeletedCharactersStore(data: Record<string, { id: string; deletedAt: string; email?: string }>) {
+    try {
+      const dir = path.dirname(DELETED_CHARACTERS_STORE_PATH);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(DELETED_CHARACTERS_STORE_PATH, JSON.stringify(data, null, 2), "utf-8");
+    } catch (e) {
+      console.error("[DeletedCharactersStore] Save error:", e);
+    }
+  }
+
+  function getEntityTimestampMs(entity: any): number {
+    if (!entity || typeof entity !== "object") return 0;
+    const raw = entity.updatedAt || entity.updated_at || entity.createdAt || entity.created_at;
+    if (!raw) return 0;
+    const ms = new Date(raw).getTime();
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
+  // Cross-device libraries store (items, spells, materials, bestiary)
+  const LIBRARIES_STORE_PATH = path.join(process.cwd(), "data", "libraries_store.json");
+  const VALID_LIBRARY_TYPES = new Set(["items", "spells", "materials", "bestiary"]);
+
+  interface LibraryUserBucket {
+    entries: Record<string, any>;
+    deletedIds: Record<string, string>;
+  }
+
+  function getLibrariesStore(): Record<string, Record<string, LibraryUserBucket>> {
+    try {
+      if (fs.existsSync(LIBRARIES_STORE_PATH)) {
+        const raw = fs.readFileSync(LIBRARIES_STORE_PATH, "utf-8");
+        return JSON.parse(raw) || {};
+      }
+    } catch (e) {
+      console.error("[LibrariesStore] Read error:", e);
+    }
+    return {};
+  }
+
+  function saveLibrariesStore(data: Record<string, Record<string, LibraryUserBucket>>) {
+    try {
+      const dir = path.dirname(LIBRARIES_STORE_PATH);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(LIBRARIES_STORE_PATH, JSON.stringify(data, null, 2), "utf-8");
+    } catch (e) {
+      console.error("[LibrariesStore] Save error:", e);
+    }
+  }
+
+  function getLibraryBucket(store: Record<string, Record<string, LibraryUserBucket>>, libType: string, emailKey: string): LibraryUserBucket {
+    if (!store[libType]) store[libType] = {};
+    if (!store[libType][emailKey]) {
+      store[libType][emailKey] = { entries: {}, deletedIds: {} };
+    } else {
+      if (!store[libType][emailKey].entries) store[libType][emailKey].entries = {};
+      if (!store[libType][emailKey].deletedIds) store[libType][emailKey].deletedIds = {};
+    }
+    return store[libType][emailKey];
+  }
+
   // Cross-device user accounts persistence store (PC <-> Mobile auth sync)
   const USERS_STORE_PATH = path.join(process.cwd(), "data", "users_store.json");
 
@@ -403,7 +478,7 @@ async function startServer() {
             if (!res.headersSent) {
               // Resilient internal store fallback when target Supabase port is not running
               if (targetPath.startsWith('/auth/v1/health')) {
-                return res.status(200).json({ status: "ok", name: "GoTrue", version: "DemonsDespair-v1.15.12" });
+                return res.status(503).json({ status: "offline", name: "GoTrue", version: "DemonsDespair-v1.15.13", error: "Local Supabase unavailable" });
               }
 
               if (targetPath.startsWith('/rest/v1/characters')) {
@@ -773,7 +848,7 @@ async function startServer() {
         const timeout = setTimeout(() => controller.abort(), 2500);
         const start = Date.now();
         const headers: Record<string, string> = { 
-          "User-Agent": "DemonsDespair/1.15.12",
+          "User-Agent": "DemonsDespair/1.15.13",
           "apikey": anonKey,
           "Authorization": `Bearer ${anonKey}`
         };
@@ -837,13 +912,13 @@ async function startServer() {
     }
 
     return res.json({
-      online: true,
-      status: 200,
-      latency: 5,
+      online: false,
+      status: 503,
+      latency: 0,
       url: active.url,
       activeUrl: active.url,
       isCurrentTarget: true,
-      message: "Armazenamento e sincronização em nuvem ativa."
+      error: lastError
     });
   });
 
@@ -2027,16 +2102,27 @@ async function startServer() {
     const cleanEmail = email ? String(email).trim().toLowerCase() : "";
     const cleanCamp = campaignId ? String(campaignId).trim() : "";
 
+    const deletedStore = getDeletedCharactersStore();
     const charMap = new Map<string, any>();
+
+    const upsertLatestIntoMap = (candidate: any) => {
+      if (!candidate || !candidate.id || deletedStore[candidate.id]) return;
+      const existing = charMap.get(candidate.id);
+      if (!existing) {
+        charMap.set(candidate.id, candidate);
+        return;
+      }
+      const existingTime = getEntityTimestampMs(existing);
+      const candidateTime = getEntityTimestampMs(candidate);
+      if (candidateTime > existingTime) {
+        charMap.set(candidate.id, { ...existing, ...candidate });
+      }
+    };
 
     // A. Read from characters_store.json
     try {
       const store = getCharactersStore();
-      Object.values(store).forEach((c: any) => {
-        if (c && c.id) {
-          charMap.set(c.id, c);
-        }
-      });
+      Object.values(store).forEach((c: any) => upsertLatestIntoMap(c));
     } catch (e) {}
 
     // B. Also scan campaign_characters_store.json so campaign linked chars are never lost
@@ -2045,8 +2131,8 @@ async function startServer() {
       Object.entries(campCharStore).forEach(([cId, chars]) => {
         if (Array.isArray(chars)) {
           chars.forEach((c: any) => {
-            if (c && c.id && !charMap.has(c.id)) {
-              charMap.set(c.id, { ...c, campaignId: c.campaignId || cId });
+            if (c && c.id) {
+              upsertLatestIntoMap({ ...c, campaignId: c.campaignId || cId });
             }
           });
         }
@@ -2075,8 +2161,15 @@ async function startServer() {
           if (Array.isArray(rows)) {
             rows.forEach((r: any) => {
               const rData = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {});
-              const charObj = { ...r, ...rData, id: r.id };
-              charMap.set(r.id, charObj);
+              const charObj = {
+                ...r,
+                ...rData,
+                id: r.id,
+                userEmail: (r.user_email || rData.userEmail || '').trim().toLowerCase(),
+                updated_at: rData.updatedAt || rData.updated_at || r.updated_at,
+                updatedAt: rData.updatedAt || r.updated_at || rData.updated_at
+              };
+              upsertLatestIntoMap(charObj);
             });
           }
         }
@@ -2096,12 +2189,17 @@ async function startServer() {
       list = list.filter((c: any) => (c.campaignId || c.campaign_id) === cleanCamp);
     }
 
-    return res.json({ success: true, count: list.length, characters: list });
+    return res.json({
+      success: true,
+      count: list.length,
+      characters: list,
+      deletedIds: Object.keys(deletedStore)
+    });
   });
 
   // 2. Save / Upsert single or multiple characters
   app.post("/api/characters", async (req, res) => {
-    const { character, characters: bulkChars } = req.body || {};
+    const { character, characters: bulkChars, allowRestore } = req.body || {};
     const incoming: any[] = bulkChars && Array.isArray(bulkChars) ? bulkChars : (character ? [character] : []);
 
     if (incoming.length === 0) {
@@ -2109,15 +2207,33 @@ async function startServer() {
     }
 
     const store = getCharactersStore();
+    const deletedStore = getDeletedCharactersStore();
+    let deletedModified = false;
+    const savedChars: any[] = [];
+
     for (const c of incoming) {
       if (!c || !c.id) continue;
+
+      if (deletedStore[c.id]) {
+        if (allowRestore) {
+          delete deletedStore[c.id];
+          deletedModified = true;
+        } else {
+          // Respect cross-device deletion tombstone
+          continue;
+        }
+      }
+
       const cleanEmail = (c.userEmail || c.user_email || "").trim().toLowerCase();
+      const nowIso = c.updatedAt || c.updated_at || new Date().toISOString();
       const updated = {
         ...c,
         userEmail: cleanEmail || c.userEmail,
-        updated_at: new Date().toISOString()
+        updatedAt: nowIso,
+        updated_at: nowIso
       };
       store[c.id] = updated;
+      savedChars.push(updated);
 
       // If linked to a campaign, update campaign_characters_store as well
       if (c.campaignId) {
@@ -2130,9 +2246,45 @@ async function startServer() {
       }
     }
 
-    saveCharactersStore(store);
+    if (deletedModified) {
+      saveDeletedCharactersStore(deletedStore);
+    }
+    if (savedChars.length > 0) {
+      saveCharactersStore(store);
 
-    return res.json({ success: true, count: incoming.length, character: incoming[0] });
+      // Mirror to Supabase Local in background if reachable
+      isSupabaseReachable().then(async (reachable) => {
+        if (!reachable) return;
+        for (const updated of savedChars) {
+          const cleanEmail = (updated.userEmail || updated.user_email || "").trim().toLowerCase();
+          if (!cleanEmail) continue;
+          await fetch(`${getTargetSupabase()}/rest/v1/characters`, {
+            method: "POST",
+            headers: {
+              apikey: SERVICE_ROLE_KEY,
+              Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
+              "Content-Type": "application/json",
+              Prefer: "resolution=merge-duplicates"
+            },
+            body: JSON.stringify({
+              id: updated.id,
+              user_id: updated.userId || updated.user_id || cleanEmail,
+              user_email: cleanEmail,
+              campaign_id: updated.campaignId || updated.campaign_id || null,
+              data: updated,
+              updated_at: updated.updated_at || new Date().toISOString()
+            })
+          }).catch(() => {});
+        }
+      }).catch(() => {});
+    }
+
+    return res.json({
+      success: true,
+      count: savedChars.length,
+      character: savedChars[0] || incoming[0],
+      deletedIds: Object.keys(deletedStore)
+    });
   });
 
   // 3. Bidirectional Master Sync Endpoint: merges client characters with server store
@@ -2145,50 +2297,73 @@ async function startServer() {
     }
 
     const store = getCharactersStore();
+    const deletedStore = getDeletedCharactersStore();
     const incomingList: any[] = Array.isArray(clientChars) ? clientChars : [];
+
+    // Ensure campaign_characters_store entries for this email are also represented in store (excluding tombstones)
+    try {
+      const campCharStore = getCampaignCharactersStore();
+      Object.entries(campCharStore).forEach(([cId, chars]) => {
+        if (Array.isArray(chars)) {
+          chars.forEach((c: any) => {
+            if (!c || !c.id || deletedStore[c.id]) return;
+            const cEmail = (c.userEmail || c.user_email || "").trim().toLowerCase();
+            if (cEmail !== cleanEmail) return;
+            const existing = store[c.id];
+            if (!existing || getEntityTimestampMs(c) > getEntityTimestampMs(existing)) {
+              store[c.id] = { ...c, campaignId: c.campaignId || cId, userEmail: cleanEmail };
+            }
+          });
+        }
+      });
+    } catch (e) {}
 
     // For every incoming character from the client:
     for (const char of incomingList) {
       if (!char || !char.id) continue;
-      // Skip default empty placeholder if client already has real characters
-      if (char.nome === "Novo Personagem" && (!char.armas || char.armas.length === 0) && incomingList.length > 1) {
+      if (deletedStore[char.id]) continue;
+      // Skip default empty placeholder
+      if (char.nome === "Novo Personagem" && (!char.armas || char.armas.length === 0) && (!char.magias || char.magias.length === 0)) {
         continue;
       }
 
       const existing = store[char.id];
       if (!existing) {
-        // New character uploaded by client
+        const iso = char.updatedAt || char.updated_at || new Date().toISOString();
         store[char.id] = {
           ...char,
           userEmail: cleanEmail,
-          updated_at: char.updated_at || new Date().toISOString()
+          updatedAt: iso,
+          updated_at: iso
         };
       } else {
-        // Compare updated_at timestamps or merge newer properties
-        const existingTime = existing.updated_at ? new Date(existing.updated_at).getTime() : 0;
-        const incomingTime = char.updated_at ? new Date(char.updated_at).getTime() : Date.now();
-        if (incomingTime >= existingTime) {
+        // Compare updatedAt/updated_at timestamps cleanly without inventing Date.now() for undated stale client records
+        const existingTime = getEntityTimestampMs(existing);
+        const incomingTime = getEntityTimestampMs(char);
+        if (incomingTime > existingTime || (incomingTime === 0 && existingTime === 0 && char.isDirty)) {
+          const iso = char.updatedAt || char.updated_at || new Date().toISOString();
           store[char.id] = {
             ...existing,
             ...char,
             userEmail: cleanEmail,
-            updated_at: new Date().toISOString()
+            updatedAt: iso,
+            updated_at: iso
           };
         }
       }
 
       // If linked to a campaign, ensure it's in campaign_characters_store
-      if (char.campaignId) {
+      if (store[char.id]?.campaignId) {
         try {
           const campCharStore = getCampaignCharactersStore();
-          const currentList = campCharStore[char.campaignId] || [];
-          campCharStore[char.campaignId] = [...currentList.filter((item: any) => item.id !== char.id), store[char.id]];
+          const currentList = campCharStore[store[char.id].campaignId] || [];
+          campCharStore[store[char.id].campaignId] = [...currentList.filter((item: any) => item.id !== char.id), store[char.id]];
           saveCampaignCharactersStore(campCharStore);
         } catch (e) {}
       }
     }
 
-    // If Supabase Local is reachable, fetch any characters stored in Supabase table
+    // If Supabase Local is reachable, merge Supabase characters with store by timestamp
     if (await isSupabaseReachable()) {
       try {
         const controller = new AbortController();
@@ -2206,18 +2381,33 @@ async function startServer() {
           const rows = await sbRes.json();
           if (Array.isArray(rows)) {
             rows.forEach((r: any) => {
+              if (!r?.id || deletedStore[r.id]) return;
               const rData = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {});
-              const charObj = { ...r, ...rData, id: r.id, userEmail: cleanEmail };
-              if (!store[r.id]) {
+              const iso = rData.updatedAt || r.updated_at || rData.updated_at || new Date().toISOString();
+              const charObj = {
+                ...r,
+                ...rData,
+                id: r.id,
+                userEmail: cleanEmail,
+                updatedAt: iso,
+                updated_at: iso
+              };
+              const existing = store[r.id];
+              if (!existing || getEntityTimestampMs(charObj) > getEntityTimestampMs(existing)) {
                 store[r.id] = charObj;
               }
             });
           }
         }
 
-        // Also push client characters to Supabase Local
-        for (const char of incomingList) {
-          if (!char || !char.id) continue;
+        // Also push all current user characters from store to Supabase Local
+        const userStoreChars = Object.values(store).filter((c: any) => {
+          if (!c || !c.id || deletedStore[c.id]) return false;
+          const cEmail = (c.userEmail || c.user_email || c.userId || "").trim().toLowerCase();
+          return cEmail === cleanEmail;
+        });
+
+        for (const char of userStoreChars) {
           await fetch(`${getTargetSupabase()}/rest/v1/characters`, {
             method: "POST",
             headers: {
@@ -2232,7 +2422,7 @@ async function startServer() {
               user_email: cleanEmail,
               campaign_id: char.campaignId || char.campaign_id || null,
               data: char,
-              updated_at: new Date().toISOString()
+              updated_at: char.updated_at || char.updatedAt || new Date().toISOString()
             })
           }).catch(() => {});
         }
@@ -2241,10 +2431,10 @@ async function startServer() {
 
     saveCharactersStore(store);
 
-    // Collect all characters belonging to this user
+    // Collect all non-deleted characters belonging to this user
     const userChars: any[] = [];
     Object.values(store).forEach((c: any) => {
-      if (!c || !c.id) return;
+      if (!c || !c.id || deletedStore[c.id]) return;
       const cEmail = (c.userEmail || c.user_email || c.userId || "").trim().toLowerCase();
       if (cEmail === cleanEmail) {
         userChars.push(c);
@@ -2252,21 +2442,36 @@ async function startServer() {
     });
 
     console.log(`📡 [API /characters/sync] Sincronização concluída para ${cleanEmail}: ${userChars.length} fichas.`);
-    return res.json({ success: true, count: userChars.length, characters: userChars });
+    return res.json({
+      success: true,
+      count: userChars.length,
+      characters: userChars,
+      deletedIds: Object.keys(deletedStore)
+    });
   });
 
-  // 4. Delete character by ID
+  // 4. Delete character by ID (with tombstone persistence across devices)
   app.delete("/api/characters/:characterId", async (req, res) => {
     const { characterId } = req.params;
     if (!characterId) return res.status(400).json({ error: "characterId é obrigatório." });
 
     const store = getCharactersStore();
+    const deletedStore = getDeletedCharactersStore();
+    const existingEmail = store[characterId]?.userEmail || store[characterId]?.user_email;
+
+    deletedStore[characterId] = {
+      id: characterId,
+      deletedAt: new Date().toISOString(),
+      ...(existingEmail ? { email: String(existingEmail).trim().toLowerCase() } : {})
+    };
+    saveDeletedCharactersStore(deletedStore);
+
     if (store[characterId]) {
       delete store[characterId];
       saveCharactersStore(store);
     }
 
-    // Also purge from all campaign characters
+    // Also purge from all campaign characters and campaign playerCharacters
     try {
       const campCharStore = getCampaignCharactersStore();
       let modified = false;
@@ -2282,7 +2487,264 @@ async function startServer() {
       if (modified) saveCampaignCharactersStore(campCharStore);
     } catch (e) {}
 
-    return res.json({ success: true, characterId });
+    try {
+      const campStore = getCampaignsStore();
+      let campModified = false;
+      for (const [campId, camp] of Object.entries(campStore)) {
+        if (camp && Array.isArray(camp.playerCharacters)) {
+          const filtered = camp.playerCharacters.filter((c: any) => c.id !== characterId);
+          if (filtered.length !== camp.playerCharacters.length) {
+            camp.playerCharacters = filtered;
+            campModified = true;
+          }
+        }
+      }
+      if (campModified) saveCampaignsStore(campStore);
+    } catch (e) {}
+
+    // Mirror deletion to Supabase Local if reachable
+    if (await isSupabaseReachable()) {
+      fetch(`${getTargetSupabase()}/rest/v1/characters?id=eq.${encodeURIComponent(characterId)}`, {
+        method: "DELETE",
+        headers: {
+          apikey: SERVICE_ROLE_KEY,
+          Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
+          Accept: "application/json"
+        }
+      }).catch(() => {});
+    }
+
+    return res.json({ success: true, characterId, deletedIds: Object.keys(deletedStore) });
+  });
+
+  // 5. Cross-Device Library APIs (Items, Spells, Materials, Bestiary)
+  app.get("/api/library/:type", async (req, res) => {
+    const libType = String(req.params.type || "").trim().toLowerCase();
+    if (!VALID_LIBRARY_TYPES.has(libType)) {
+      return res.status(400).json({ error: "Tipo de biblioteca inválido." });
+    }
+    const cleanEmail = req.query.email ? String(req.query.email).trim().toLowerCase() : "";
+    const masterId = req.query.masterId ? String(req.query.masterId).trim() : "";
+    if (!cleanEmail) {
+      return res.status(400).json({ error: "email é obrigatório." });
+    }
+
+    const store = getLibrariesStore();
+    const bucket = getLibraryBucket(store, libType, cleanEmail);
+
+    // If materials or bestiary and local Supabase is reachable, merge Supabase rows into bucket
+    if ((libType === "materials" || libType === "bestiary") && await isSupabaseReachable()) {
+      try {
+        const usersStore = getUsersStore();
+        const storedUid = usersStore[cleanEmail]?.id;
+        const idsToFetch = Array.from(new Set([masterId, storedUid].filter(Boolean)));
+        for (const uid of idsToFetch) {
+          const sbRes = await fetch(`${getTargetSupabase()}/rest/v1/${libType}?master_id=eq.${encodeURIComponent(uid)}&select=*`, {
+            headers: {
+              apikey: SERVICE_ROLE_KEY,
+              Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
+              Accept: "application/json"
+            }
+          });
+          if (sbRes.ok) {
+            const rows = await sbRes.json();
+            if (Array.isArray(rows)) {
+              let changed = false;
+              for (const r of rows) {
+                const itemData = typeof r.data === "string" ? JSON.parse(r.data) : (r.data || {});
+                const itemId = r.id || itemData.id;
+                if (!itemId || bucket.deletedIds[itemId]) continue;
+                const mergedItem = {
+                  ...itemData,
+                  id: itemId,
+                  updatedAt: itemData.updatedAt || r.updated_at || new Date().toISOString()
+                };
+                const existing = bucket.entries[itemId];
+                if (!existing || getEntityTimestampMs(mergedItem) > getEntityTimestampMs(existing)) {
+                  bucket.entries[itemId] = mergedItem;
+                  changed = true;
+                }
+              }
+              if (changed) saveLibrariesStore(store);
+            }
+          }
+        }
+      } catch (e) {}
+    }
+
+    const items = Object.values(bucket.entries).filter((it: any) => it && it.id && !bucket.deletedIds[it.id]);
+    return res.json({
+      success: true,
+      items,
+      deletedIds: Object.keys(bucket.deletedIds)
+    });
+  });
+
+  app.post("/api/library/:type", async (req, res) => {
+    const libType = String(req.params.type || "").trim().toLowerCase();
+    if (!VALID_LIBRARY_TYPES.has(libType)) {
+      return res.status(400).json({ error: "Tipo de biblioteca inválido." });
+    }
+    const { email, item, items: bulkItems } = req.body || {};
+    const cleanEmail = (email || "").trim().toLowerCase();
+    if (!cleanEmail) {
+      return res.status(400).json({ error: "email é obrigatório." });
+    }
+
+    const incoming: any[] = Array.isArray(bulkItems) ? bulkItems : (item ? [item] : []);
+    if (incoming.length === 0) {
+      return res.status(400).json({ error: "Nenhum item fornecido." });
+    }
+
+    const store = getLibrariesStore();
+    const bucket = getLibraryBucket(store, libType, cleanEmail);
+
+    for (const entry of incoming) {
+      if (!entry || !entry.id) continue;
+      if (bucket.deletedIds[entry.id]) {
+        delete bucket.deletedIds[entry.id];
+      }
+      const nowIso = entry.updatedAt || new Date().toISOString();
+      bucket.entries[entry.id] = {
+        ...entry,
+        updatedAt: nowIso
+      };
+    }
+
+    saveLibrariesStore(store);
+    return res.json({
+      success: true,
+      items: Object.values(bucket.entries),
+      deletedIds: Object.keys(bucket.deletedIds)
+    });
+  });
+
+  app.post("/api/library/:type/sync", async (req, res) => {
+    const libType = String(req.params.type || "").trim().toLowerCase();
+    if (!VALID_LIBRARY_TYPES.has(libType)) {
+      return res.status(400).json({ error: "Tipo de biblioteca inválido." });
+    }
+    const { email, masterId, items: clientItems } = req.body || {};
+    const cleanEmail = (email || "").trim().toLowerCase();
+    if (!cleanEmail) {
+      return res.status(400).json({ error: "email é obrigatório." });
+    }
+
+    const store = getLibrariesStore();
+    const bucket = getLibraryBucket(store, libType, cleanEmail);
+    const incoming: any[] = Array.isArray(clientItems) ? clientItems : [];
+
+    for (const entry of incoming) {
+      if (!entry || !entry.id || bucket.deletedIds[entry.id]) continue;
+      const existing = bucket.entries[entry.id];
+      const existingTime = getEntityTimestampMs(existing);
+      const incomingTime = getEntityTimestampMs(entry);
+      if (!existing || incomingTime >= existingTime) {
+        bucket.entries[entry.id] = {
+          ...existing,
+          ...entry,
+          updatedAt: entry.updatedAt || new Date().toISOString()
+        };
+      }
+    }
+
+    // Mirror from/to Supabase if reachable for materials and bestiary
+    if ((libType === "materials" || libType === "bestiary") && await isSupabaseReachable()) {
+      try {
+        const usersStore = getUsersStore();
+        const storedUid = usersStore[cleanEmail]?.id;
+        const targetUid = masterId || storedUid;
+        if (targetUid) {
+          const sbRes = await fetch(`${getTargetSupabase()}/rest/v1/${libType}?master_id=eq.${encodeURIComponent(targetUid)}&select=*`, {
+            headers: {
+              apikey: SERVICE_ROLE_KEY,
+              Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
+              Accept: "application/json"
+            }
+          });
+          if (sbRes.ok) {
+            const rows = await sbRes.json();
+            if (Array.isArray(rows)) {
+              for (const r of rows) {
+                const itemData = typeof r.data === "string" ? JSON.parse(r.data) : (r.data || {});
+                const itemId = r.id || itemData.id;
+                if (!itemId || bucket.deletedIds[itemId]) continue;
+                const mergedItem = {
+                  ...itemData,
+                  id: itemId,
+                  updatedAt: itemData.updatedAt || r.updated_at || new Date().toISOString()
+                };
+                const existing = bucket.entries[itemId];
+                if (!existing || getEntityTimestampMs(mergedItem) > getEntityTimestampMs(existing)) {
+                  bucket.entries[itemId] = mergedItem;
+                }
+              }
+            }
+          }
+
+          // Push entries from store to Supabase
+          for (const entry of Object.values(bucket.entries)) {
+            if (!entry || !entry.id || bucket.deletedIds[entry.id]) continue;
+            const payload = libType === "bestiary"
+              ? { id: entry.id, master_id: targetUid, name: entry.name || "Sem Nome", data: entry, updated_at: entry.updatedAt || new Date().toISOString() }
+              : { id: entry.id, master_id: targetUid, data: entry, updated_at: entry.updatedAt || new Date().toISOString() };
+            await fetch(`${getTargetSupabase()}/rest/v1/${libType}`, {
+              method: "POST",
+              headers: {
+                apikey: SERVICE_ROLE_KEY,
+                Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
+                "Content-Type": "application/json",
+                Prefer: "resolution=merge-duplicates"
+              },
+              body: JSON.stringify(payload)
+            }).catch(() => {});
+          }
+        }
+      } catch (e) {}
+    }
+
+    saveLibrariesStore(store);
+    const items = Object.values(bucket.entries).filter((it: any) => it && it.id && !bucket.deletedIds[it.id]);
+    return res.json({
+      success: true,
+      items,
+      deletedIds: Object.keys(bucket.deletedIds)
+    });
+  });
+
+  app.delete("/api/library/:type/:itemId", async (req, res) => {
+    const libType = String(req.params.type || "").trim().toLowerCase();
+    const itemId = String(req.params.itemId || "").trim();
+    const cleanEmail = req.query.email ? String(req.query.email).trim().toLowerCase() : "";
+    if (!VALID_LIBRARY_TYPES.has(libType)) {
+      return res.status(400).json({ error: "Tipo de biblioteca inválido." });
+    }
+    if (!itemId || !cleanEmail) {
+      return res.status(400).json({ error: "itemId e email são obrigatórios." });
+    }
+
+    const store = getLibrariesStore();
+    const bucket = getLibraryBucket(store, libType, cleanEmail);
+    delete bucket.entries[itemId];
+    bucket.deletedIds[itemId] = new Date().toISOString();
+    saveLibrariesStore(store);
+
+    if ((libType === "materials" || libType === "bestiary") && await isSupabaseReachable()) {
+      fetch(`${getTargetSupabase()}/rest/v1/${libType}?id=eq.${encodeURIComponent(itemId)}`, {
+        method: "DELETE",
+        headers: {
+          apikey: SERVICE_ROLE_KEY,
+          Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
+          Accept: "application/json"
+        }
+      }).catch(() => {});
+    }
+
+    return res.json({
+      success: true,
+      itemId,
+      deletedIds: Object.keys(bucket.deletedIds)
+    });
   });
 
   // chat oracle endpoint

@@ -279,6 +279,8 @@ export interface Character {
   isRemoteSynced?: boolean;
   isVttGenerated?: boolean;
   isEnemy?: boolean;
+  updatedAt?: string;
+  updated_at?: string;
   nome: string;
   etnia: string;
   dinheiro: {

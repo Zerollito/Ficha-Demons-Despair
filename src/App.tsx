@@ -119,7 +119,7 @@ import {
   isSupabaseConnected as initialSupabaseConnected
 } from "./lib/supabase";
 import type { FirebaseUserLike as User } from "./lib/supabase";
-import { subscribeToUserCharacters, saveCharacterToFirestore, deleteCharacterFromFirestore, getMaxCapacity, isFirearmItem, isBowItem } from "./services/characterService";
+import { subscribeToUserCharacters, saveCharacterToFirestore, deleteCharacterFromFirestore, getMaxCapacity, isFirearmItem, isBowItem, applyServerDeletedBlacklist, removeCharacterFromDeletedBlacklist } from "./services/characterService";
 import { 
   createCampaign, 
   saveCampaign,
@@ -599,7 +599,7 @@ const sanitizeCharacter = (char: any): Character => {
 
 const getSyncJson = (char: Character) => {
   const cleaned = sanitizeCharacter(char);
-  const { updatedAt, isRemoteSynced, isLocalOnly, userId, userEmail, campaignId, ...rest } = cleaned as any;
+  const { updatedAt, updated_at, isRemoteSynced, isLocalOnly, userId, userEmail, campaignId, ...rest } = cleaned as any;
   
   const sortObject = (obj: any): any => {
     if (obj === null || typeof obj !== 'object') return obj;
@@ -1172,11 +1172,18 @@ function App() {
 
   // Restaura uma ficha individual específica para a lista ativa do usuário
   const handleRestoreSingleCharacter = useCallback((char: any) => {
+    if (char?.id) {
+      deletedCharsRef.current.delete(char.id);
+      removeCharacterFromDeletedBlacklist(char.id);
+    }
+    const nowIso = new Date().toISOString();
+    const sanitized = sanitizeCharacter({
+      ...char,
+      userEmail: (user?.email || char.userEmail || "").trim().toLowerCase(),
+      updatedAt: nowIso,
+      updated_at: nowIso
+    });
     setState(prev => {
-      const sanitized = sanitizeCharacter({
-        ...char,
-        userEmail: (user?.email || char.userEmail || "").trim().toLowerCase()
-      });
       const exists = prev.characters.some(c => c.id === sanitized.id);
       let updatedChars = exists 
         ? prev.characters.map(c => c.id === sanitized.id ? sanitized : c)
@@ -1207,6 +1214,7 @@ function App() {
       };
     });
     if (user?.uid) {
+      saveCharacterToFirestore(sanitized, { allowRestore: true }).catch(console.error);
       syncLocalToCloud().catch(console.error);
     }
   }, [user, showToast]);
@@ -1471,8 +1479,8 @@ function App() {
 
   // Firebase Sync Effect
   useEffect(() => {
-    if (!user?.uid) {
-      setIsLoadingSync(false);
+    if (!user?.uid || authLoading) {
+      if (!user?.uid) setIsLoadingSync(false);
       return;
     }
     
@@ -1480,10 +1488,48 @@ function App() {
     setIsLoadingSync(true);
     lastSyncedRef.current = {}; // Limpa cache ao trocar de usuário
 
+    const getCharTs = (c: any): number => {
+      if (!c || typeof c !== 'object') return 0;
+      const raw = c.updatedAt || c.updated_at || c.createdAt || c.created_at;
+      if (!raw) return 0;
+      const ms = new Date(raw).getTime();
+      return Number.isFinite(ms) ? ms : 0;
+    };
+
+    const onServerDeleted = (e: any) => {
+      const ids: string[] = e?.detail?.deletedIds || [];
+      if (!Array.isArray(ids) || ids.length === 0) return;
+      ids.forEach(id => {
+        if (id) deletedCharsRef.current.add(id);
+      });
+      const idSet = new Set(ids);
+      setState(prev => {
+        const filtered = (prev.characters || []).filter(c => !idSet.has(c.id));
+        if (filtered.length === (prev.characters || []).length) return prev;
+        return {
+          ...prev,
+          characters: filtered,
+          activeCharacterId: idSet.has(prev.activeCharacterId || "")
+            ? (filtered[0]?.id || "")
+            : prev.activeCharacterId,
+          dirtyCharacterIds: (prev.dirtyCharacterIds || []).filter(id => !idSet.has(id))
+        };
+      });
+    };
+    window.addEventListener('characters_server_deleted', onServerDeleted);
+
     // Auto-analisar e restaurar tudo atrelado ao e-mail no Supabase
     if (user.email) {
       forceSyncAndRestoreByEmail(user.email, user.uid).catch(e => {
         console.warn("⚠️ [Sync] Auto-restauração por e-mail em background:", e);
+      });
+
+      const userEmailLower = user.email.trim().toLowerCase();
+      const localOwnChars = (state.characters || []).filter(c => {
+        if (!c || !c.id || deletedCharsRef.current.has(c.id)) return false;
+        if (c.nome === "Novo Personagem" && (!c.armas || c.armas.length === 0) && (!c.magias || c.magias.length === 0)) return false;
+        const cEmail = (c.userEmail || "").trim().toLowerCase();
+        return !cEmail || cEmail === userEmailLower;
       });
 
       // Sincronização mestre com backend persistente (PC <-> Mobile)
@@ -1492,44 +1538,57 @@ function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           email: user.email,
-          characters: (state.characters || []).filter(c => c.nome !== "Novo Personagem" || (c.armas && c.armas.length > 0))
+          characters: localOwnChars
         })
       }).then(r => r.json()).then(data => {
-        if (data.characters && Array.isArray(data.characters) && data.characters.length > 0) {
+        if (Array.isArray(data?.deletedIds) && data.deletedIds.length > 0) {
+          applyServerDeletedBlacklist(data.deletedIds);
+          data.deletedIds.forEach((id: string) => deletedCharsRef.current.add(id));
+        }
+
+        if (data.characters && Array.isArray(data.characters)) {
           console.log(`📡 [App Master Sync] ${data.characters.length} fichas sincronizadas com o servidor para ${user.email}`);
           const blacklist = deletedCharsRef.current;
           const valid = data.characters
             .filter((c: any) => c && c.id && !blacklist.has(c.id))
-            .map(c => ({ ...sanitizeCharacter(c), isRemoteSynced: true }));
+            .map((c: any) => ({ ...sanitizeCharacter(c), isRemoteSynced: true }));
 
-          if (valid.length > 0) {
-            setState(prev => {
-              const currentChars = prev.characters || [];
-              const isOnlyPlaceholder = currentChars.length === 1 && 
-                currentChars[0].nome === "Novo Personagem" && 
-                (!currentChars[0].armas || currentChars[0].armas.length === 0);
+          setState(prev => {
+            const dirtyIds = new Set(prev.dirtyCharacterIds || []);
+            const currentChars = (prev.characters || []).filter(c => !blacklist.has(c.id));
+            const isOnlyPlaceholder = currentChars.length === 1 && 
+              currentChars[0].nome === "Novo Personagem" && 
+              (!currentChars[0].armas || currentChars[0].armas.length === 0);
 
-              const charMap = new Map<string, Character>();
-              if (!isOnlyPlaceholder) {
-                currentChars.forEach(c => charMap.set(c.id, c));
+            const charMap = new Map<string, Character>();
+            if (!isOnlyPlaceholder) {
+              currentChars.forEach(c => charMap.set(c.id, c));
+            }
+            valid.forEach((c: Character) => {
+              const existing = charMap.get(c.id);
+              if (!existing) {
+                lastSyncedRef.current[c.id] = getSyncJson(c);
+                charMap.set(c.id, c);
+              } else if (dirtyIds.has(c.id) || getCharTs(existing) > getCharTs(c)) {
+                charMap.set(c.id, { ...c, ...existing, isRemoteSynced: true });
+              } else {
+                lastSyncedRef.current[c.id] = getSyncJson(c);
+                charMap.set(c.id, { ...c, isRemoteSynced: true });
               }
-              valid.forEach(c => {
-                const existing = charMap.get(c.id);
-                charMap.set(c.id, existing ? { ...c, ...existing, isRemoteSynced: true } : c);
-              });
-
-              const finalChars = Array.from(charMap.values());
-              const activeId = finalChars.some(c => c.id === prev.activeCharacterId)
-                ? prev.activeCharacterId
-                : (finalChars[0]?.id || "");
-
-              return {
-                ...prev,
-                characters: finalChars,
-                activeCharacterId: activeId
-              };
             });
-          }
+
+            const finalChars = Array.from(charMap.values());
+            const activeId = finalChars.some(c => c.id === prev.activeCharacterId)
+              ? prev.activeCharacterId
+              : (finalChars[0]?.id || "");
+
+            return {
+              ...prev,
+              characters: finalChars,
+              activeCharacterId: activeId,
+              dirtyCharacterIds: Array.from(dirtyIds).filter(id => !blacklist.has(id))
+            };
+          });
         }
       }).catch(() => {});
     }
@@ -1537,25 +1596,19 @@ function App() {
     const unsubscribe = subscribeToUserCharacters(user.uid, user.email || "", (fireChars, metadata) => {
       console.log(`📡 [Sync] ${fireChars.length} personagens carregados (${metadata.fromCache ? 'Cache' : 'Servidor'}). Pendentes: ${metadata.hasPendingWrites}`);
       
-      // Só paramos o loading principal quando recebemos dados do servidor (ou se o cache estiver vazio e carregado)
       if (!metadata.fromCache) {
         setIsLoadingSync(false);
       }
 
-      // We keep deleted character IDs in deletedCharsRef to ensure they are never resurrected.
-      // This prevents race conditions and snapshot glitches from bringing deleted characters back.
-
-      // Sanitize characters from Firestore and exclude those deleted locally
       const sanitizedFireChars = fireChars
         .filter(fc => !deletedCharsRef.current.has(fc.id))
         .map(fc => ({ ...sanitizeCharacter(fc), isRemoteSynced: true }));
 
       setState(prev => {
-        const dirtyIds = new Set(prev.dirtyCharacterIds || []);
+        const blacklist = deletedCharsRef.current;
+        const dirtyIds = new Set((prev.dirtyCharacterIds || []).filter(id => !blacklist.has(id)));
         
-        // Se a única ficha local for o "Novo Personagem" inicial/vazio, e temos fichas no servidor,
-        // vamos descartá-lo para evitar que ele seja fundido como "ficha local nova" e suba para o servidor.
-        let localCharacters = prev.characters;
+        let localCharacters = (prev.characters || []).filter(c => !blacklist.has(c.id));
         if (localCharacters.length === 1 && 
             localCharacters[0].nome === "Novo Personagem" && 
             !localCharacters[0].isRemoteSynced && 
@@ -1567,7 +1620,6 @@ function App() {
         
         const userEmailLower = (user.email || '').trim().toLowerCase();
 
-        // Map Firestore characters to our state
         const mergedCharacters = sanitizedFireChars.map(fChar => {
           const charJson = getSyncJson(fChar);
           const localMatch = localCharacters.find(lc => lc.id === fChar.id);
@@ -1578,24 +1630,27 @@ function App() {
 
           if (localMatch) {
             const localJson = getSyncJson(localMatch);
+            const localIsNewer = getCharTs(localMatch) > getCharTs(activeFChar);
             
-            // Se o servidor retornou os dados e não há writes pendentes, remove o status dirty
-            if (!metadata.hasPendingWrites && dirtyIds.has(localMatch.id)) {
+            if (!metadata.hasPendingWrites && dirtyIds.has(localMatch.id) && !localIsNewer) {
               console.log(`✅ [Sync] Ficha ${fChar.nome} confirmada pelo servidor. Limpando flag dirty.`);
               dirtyIds.delete(localMatch.id);
             }
 
-            if (localJson === charJson || !dirtyIds.has(localMatch.id)) {
+            if (localJson === charJson) {
+              dirtyIds.delete(localMatch.id);
               lastSyncedRef.current[fChar.id] = charJson;
               return { ...activeFChar, isRemoteSynced: true };
-            } else {
-              // Se a local tem alteração não salva, preservamos a local por enquanto
-              console.log(`⚠️ [Sync] Preservando alteração local de ${fChar.nome}`);
+            } else if (dirtyIds.has(localMatch.id) || localIsNewer) {
+              console.log(`⚠️ [Sync] Preservando alteração local mais recente de ${fChar.nome}`);
+              dirtyIds.add(localMatch.id);
               return { ...localMatch, isRemoteSynced: true };
+            } else {
+              lastSyncedRef.current[fChar.id] = charJson;
+              return { ...activeFChar, isRemoteSynced: true };
             }
           }
           
-          // Nova ficha vinda do servidor
           lastSyncedRef.current[fChar.id] = charJson;
           return { ...activeFChar, isRemoteSynced: true };
         });
@@ -1603,34 +1658,14 @@ function App() {
         // Adicionar fichas que só existem localmente (novas criadas off-line ou em processamento)
         const localOnly = localCharacters.filter(lc => {
           const isRemote = sanitizedFireChars.some(fc => fc.id === lc.id);
-          const lcEmail = (lc.userEmail || '').trim().toLowerCase();
-          const isOwn = lcEmail === userEmailLower;
+          if (isRemote || blacklist.has(lc.id)) return false;
 
-          // Se não é nossa ficha (por exemplo, pertence a outro jogador ou é uma criatura na campanha),
-          // não devemos aplicar a lógica de remoção/sincronização de ficha própria privada.
-          if (!isOwn) {
-            return !isRemote && !deletedCharsRef.current.has(lc.id);
-          }
-
-          // Se a ficha não existe no servidor mas existe localmente e não foi deletada pelo usuário:
-          // NUNCA excluí-la automaticamente! Preservá-la e agendar o envio ao servidor.
-          const isDeletedLocally = deletedCharsRef.current.has(lc.id);
-          if (!isRemote && !isDeletedLocally) {
-            if (!dirtyIds.has(lc.id) && lc.nome && lc.nome !== 'Novo Personagem') {
-              console.log(`🛡️ [Sync] Preservando ficha local existente para upload: ${lc.nome}`);
-              dirtyIds.add(lc.id);
-            }
-            return true;
-          }
-          
-          return false;
-        });
-
-        // Se estamos logados, queremos que as fichas locais (novas e nunca sincronizadas) subam para o servidor
-        localOnly.forEach(lc => {
           const lcEmail = (lc.userEmail || '').trim().toLowerCase();
           const isOwn = lcEmail === userEmailLower || !lcEmail;
-          if (!isOwn) return; // Não tenta subir fichas de outros usuários
+
+          if (!isOwn) {
+            return true;
+          }
 
           const wasPreviouslySynced = lc.isRemoteSynced || !!lastSyncedRef.current[lc.id];
           const isDefaultPlaceholder = lc.nome === "Novo Personagem" && 
@@ -1638,20 +1673,24 @@ function App() {
             (!lc.magias || lc.magias.length === 0) &&
             (!lc.habilidades || lc.habilidades.length === 0);
 
-          if (!wasPreviouslySynced && !dirtyIds.has(lc.id) && !isDefaultPlaceholder) {
-            console.log(`📡 [Sync] Agendando upload de ficha local nova: ${lc.nome}`);
-            dirtyIds.add(lc.id);
+          if (!dirtyIds.has(lc.id) && !isDefaultPlaceholder && lc.nome) {
+            if (!wasPreviouslySynced) {
+              console.log(`🛡️ [Sync] Preservando ficha local existente para upload: ${lc.nome}`);
+              dirtyIds.add(lc.id);
+            } else if (!metadata.fromCache) {
+              // Was previously synced, not edited locally, and no longer present on authoritative server response -> keep only if dirty
+              return false;
+            }
           }
+          return true;
         });
         
         let finalCharacters = [...mergedCharacters, ...localOnly];
         
-        // Se a lista resultante não possuir nenhuma ficha com nome personalizado/real,
-        // realiza o auto-resgate do histórico local do navegador atrelando ao usuário logado
         const hasRealCharacters = finalCharacters.some(c => c.nome && c.nome !== 'Novo Personagem');
-        if (!hasRealCharacters) {
+        if (!hasRealCharacters && metadata.fromCache) {
           const rescued = rescueAllLocalCharacters();
-          const validRescued = rescued.filter(r => r.nome && r.nome !== 'Novo Personagem');
+          const validRescued = rescued.filter(r => r.nome && r.nome !== 'Novo Personagem' && !blacklist.has(r.id));
           if (validRescued.length > 0) {
             console.log(`🛡️ [Auto-Rescue] Restaurando automaticamente ${validRescued.length} fichas do cache local.`);
             finalCharacters = validRescued.map(r => ({
@@ -1678,12 +1717,13 @@ function App() {
       if (Array.isArray(chars) && chars.length > 0) {
         setState(prev => {
           const blacklist = deletedCharsRef.current;
+          const dirtyIds = new Set(prev.dirtyCharacterIds || []);
           const valid = chars
             .filter((c: any) => c && c.id && !blacklist.has(c.id))
-            .map(c => ({ ...sanitizeCharacter(c), isRemoteSynced: true }));
+            .map((c: any) => ({ ...sanitizeCharacter(c), isRemoteSynced: true }));
           if (valid.length === 0) return prev;
 
-          const currentChars = prev.characters || [];
+          const currentChars = (prev.characters || []).filter(c => !blacklist.has(c.id));
           const isOnlyPlaceholder = currentChars.length === 1 && 
             currentChars[0].nome === "Novo Personagem" && 
             (!currentChars[0].armas || currentChars[0].armas.length === 0);
@@ -1692,9 +1732,15 @@ function App() {
           if (!isOnlyPlaceholder) {
             currentChars.forEach(c => charMap.set(c.id, c));
           }
-          valid.forEach(c => {
+          valid.forEach((c: Character) => {
             const existing = charMap.get(c.id);
-            charMap.set(c.id, existing ? { ...c, ...existing, isRemoteSynced: true } : c);
+            if (!existing) {
+              charMap.set(c.id, c);
+            } else if (dirtyIds.has(c.id) || getCharTs(existing) > getCharTs(c)) {
+              charMap.set(c.id, { ...c, ...existing, isRemoteSynced: true });
+            } else {
+              charMap.set(c.id, { ...c, isRemoteSynced: true });
+            }
           });
 
           const finalChars = Array.from(charMap.values());
@@ -1714,10 +1760,11 @@ function App() {
 
     return () => {
       console.log("Limpando assinaturas de personagens...");
+      window.removeEventListener('characters_server_deleted', onServerDeleted);
       window.removeEventListener('characters_restored_from_cloud', onRestored);
       unsubscribe();
     };
-  }, [user?.uid]);
+  }, [user?.uid, user?.email, authLoading]);
 
 
   // Subscribe to Materials
@@ -1729,10 +1776,10 @@ function App() {
     
     const unsubscribe = subscribeToMaterials(user.uid, (mats) => {
       setCustomMaterials(mats);
-    });
+    }, user.email || "");
     
     return () => unsubscribe();
-  }, [user?.uid]);
+  }, [user?.uid, user?.email]);
 
   // Master Campaigns Effect
   useEffect(() => {
@@ -3887,7 +3934,13 @@ function App() {
 
       if (!hasChanges) return prev;
 
-      const updatedChar = { ...charToUpdate, ...updates };
+      const nowIso = new Date().toISOString();
+      const updatedChar = {
+        ...charToUpdate,
+        ...updates,
+        updatedAt: nowIso,
+        updated_at: nowIso
+      };
       characters[charIndex] = updatedChar;
 
       // Sincronizar também em campaignCharacters se existir lá
@@ -4632,6 +4685,9 @@ function App() {
         const sanitizedChars = charsToImport.map(c => {
           const sanitized = sanitizeCharacter(c);
           sanitized.id = generateId(); // New ID for safety
+          const nowIso = new Date().toISOString();
+          sanitized.updatedAt = nowIso;
+          sanitized.updated_at = nowIso;
           
           // Assign ownership to the importing user
           if (user && user.email) {
@@ -4781,15 +4837,21 @@ function App() {
 
   const duplicateChar = () => {
     if (!activeChar) return;
-    const newChar = {
+    const nowIso = new Date().toISOString();
+    const newChar: Character = {
       ...activeChar,
       id: generateId(),
       nome: `${activeChar.nome} (Cópia)`,
+      userEmail: (user?.email || activeChar.userEmail || "").trim().toLowerCase(),
+      updatedAt: nowIso,
+      updated_at: nowIso,
+      isRemoteSynced: false
     };
     setState((prev) => ({
       ...prev,
       characters: [...prev.characters, newChar],
       activeCharacterId: newChar.id,
+      dirtyCharacterIds: Array.from(new Set([...(prev.dirtyCharacterIds || []), newChar.id])),
     }));
     
     // Sync to Firestore if logged in
@@ -4959,7 +5021,7 @@ function App() {
                   >
                     <div className="px-2 pb-2 mb-2 border-b border-zinc-800/50 flex items-center justify-between">
                       <span className="text-[10px] font-black text-zinc-500 uppercase tracking-widest">Navegação</span>
-                      <span className="text-[9px] font-black text-zinc-600 uppercase tracking-tighter opacity-50">v1.15.12</span>
+                      <span className="text-[9px] font-black text-zinc-600 uppercase tracking-tighter opacity-50">v1.15.13</span>
                     </div>
 
                     <div className="grid grid-cols-1 gap-1">
@@ -5069,14 +5131,14 @@ function App() {
            <div className="flex items-center gap-2 px-3 py-1.5 bg-zinc-950/50 border border-zinc-800/80 rounded-xl">
              <span className="text-[10px] font-black text-amber-500 uppercase tracking-widest leading-none">Demons Despair</span>
              <div className="w-[1px] h-3 bg-zinc-800" />
-             <span className="text-[10px] font-black text-zinc-400 font-mono leading-none">v1.15.12</span>
+             <span className="text-[10px] font-black text-zinc-400 font-mono leading-none">v1.15.13</span>
            </div>
 
            {/* Quick Active Page Status - desktop only */}
            <div className="hidden lg:flex items-center gap-3 px-4 py-2 bg-zinc-950/50 border border-zinc-800 rounded-2xl min-w-[140px]">
                <div className="flex flex-col">
                  <span className="text-[10px] font-black text-zinc-600 uppercase tracking-widest leading-none">Página Atual</span>
-                 <span className="text-[9px] font-bold text-zinc-800 uppercase tracking-tighter mt-0.5">v1.15.12</span>
+                 <span className="text-[9px] font-bold text-zinc-800 uppercase tracking-tighter mt-0.5">v1.15.13</span>
               </div>
               <div className="flex items-center gap-2 ml-1">
                 <div className={cn(
@@ -5252,7 +5314,13 @@ function App() {
             <motion.button
               whileTap={{ scale: 0.95 }}
               onClick={() => {
-                const nc = createEmptyCharacter();
+                const nowIso = new Date().toISOString();
+                const nc: Character = {
+                  ...createEmptyCharacter(),
+                  userEmail: user?.email?.trim().toLowerCase() || "",
+                  updatedAt: nowIso,
+                  updated_at: nowIso
+                };
                 setState((prev) => ({
                   ...prev,
                   characters: [...(prev.characters || []), nc],
@@ -10704,11 +10772,18 @@ itens: (c.itens || []).map(it => it.id === item.id ? { ...it, resistencia: val }
                   <motion.button
                     whileTap={{ scale: 0.95 }}
                     onClick={() => {
-                      const nc = createEmptyCharacter();
+                      const nowIso = new Date().toISOString();
+                      const nc: Character = {
+                        ...createEmptyCharacter(),
+                        userEmail: user?.email?.trim().toLowerCase() || "",
+                        updatedAt: nowIso,
+                        updated_at: nowIso
+                      };
                       setState((prev) => ({
                         ...prev,
                         characters: [nc, ...prev.characters],
                         activeCharacterId: nc.id,
+                        dirtyCharacterIds: Array.from(new Set([...(prev.dirtyCharacterIds || []), nc.id])),
                       }));
                       if (user) {
                         saveCharacterToFirestore(nc);
@@ -10994,11 +11069,18 @@ itens: (c.itens || []).map(it => it.id === item.id ? { ...it, resistencia: val }
                   <motion.button
                     whileTap={{ scale: 0.95 }}
                     onClick={() => {
-                      const nc = createEmptyCharacter();
+                      const nowIso = new Date().toISOString();
+                      const nc: Character = {
+                        ...createEmptyCharacter(),
+                        userEmail: user?.email?.trim().toLowerCase() || "",
+                        updatedAt: nowIso,
+                        updated_at: nowIso
+                      };
                       setState((prev) => ({
                         ...prev,
                         characters: [nc],
                         activeCharacterId: nc.id,
+                        dirtyCharacterIds: Array.from(new Set([...(prev.dirtyCharacterIds || []), nc.id])),
                       }));
                       if (user) saveCharacterToFirestore(nc);
                     }}

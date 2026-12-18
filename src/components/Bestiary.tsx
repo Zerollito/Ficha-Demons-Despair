@@ -221,8 +221,10 @@ export const Bestiary: React.FC<BestiaryProps> = React.memo(({ onMonsterSelect, 
         })();
       }
 
-      // Auto-seed if empty and user is logged in
-      if (monstersData.length === 0 && auth.currentUser && !hasSeededRef.current) {
+      // Auto-seed only if truly empty and not previously populated
+      if (monstersData.length > 0) {
+        hasSeededRef.current = true;
+      } else if (monstersData.length === 0 && auth.currentUser && !hasSeededRef.current) {
         hasSeededRef.current = true;
         (async () => {
           const monstersToSeed = DEFAULT_MONSTERS.map(monster => ({
@@ -235,7 +237,7 @@ export const Bestiary: React.FC<BestiaryProps> = React.memo(({ onMonsterSelect, 
       }
     });
     return () => unsubscribe();
-  }, [auth.currentUser?.uid]);
+  }, [auth.currentUser?.uid, auth.currentUser?.email]);
 
   const getInitialMonster = (): BestiaryMonster => ({
     id: generateId(),
