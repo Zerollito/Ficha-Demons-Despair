@@ -32,7 +32,7 @@ import { BestiaryMonster } from '../types';
 import { EnemyGenerator } from './EnemyGenerator';
 import { calculateProficiencyBonus, Stats } from '../rules/proficiencyRules';
 import { calculateWeaponDamageBonus } from '../rules/combatRules';
-import { getEthnicityProficiencyModifier } from '../rules/ethnicityRules';
+import { getEthnicityProficiencyModifier, getEthnicityStrengthDamageBonus } from '../rules/ethnicityRules';
 import { getNegativeEffectPenalties, getDeslocamentoBase, getVidaMaxima, getSanidadeMaxima } from '../rules/statusRules';
 import { getSurvivalPenalties } from '../rules/survivalRules';
 import { Season, getSeason, getSeasonIcon } from '../rules/timeRules';
@@ -985,9 +985,20 @@ const Token = React.memo(({ token, gridSize, onDragStart, onDragEnd, onDragMove,
 
 const isFirearmItem = (item: any) => {
   if (!item) return false;
-  const cat = (item.categoria || "").toLowerCase();
-  const type = (item.tipo || "").toLowerCase();
-  const name = (item.nome || "").toLowerCase();
+  const cat = (item.categoria || "").toLowerCase().trim();
+  const type = (item.tipo || "").toLowerCase().trim();
+  const name = (item.nome || item.name || "").toLowerCase();
+  if (
+    type === 'munição' ||
+    type === 'municao' ||
+    type === 'armadura' ||
+    type === 'acessório' ||
+    type === 'acessorio' ||
+    cat === 'munição' ||
+    cat === 'municao'
+  ) {
+    return false;
+  }
   return cat === 'arma de fogo' || 
          type === 'arma de fogo' || 
          name.includes('pistola') || 
@@ -1016,12 +1027,13 @@ const isThrowableItem = (item: any) => {
 
 const getMaxCapacity = (weapon: any): number => {
   if (!weapon) return 6;
+  const isBow = isBowItem(weapon);
   const total = weapon.municaoTotal !== undefined && weapon.municaoTotal !== null && weapon.municaoTotal !== 0 ? Number(weapon.municaoTotal) : null;
   const pente = weapon.capacidadePente !== undefined && weapon.capacidadePente !== null && weapon.capacidadePente !== 0 ? Number(weapon.capacidadePente) : null;
   
   if (total !== null && !isNaN(total)) return total;
   if (pente !== null && !isNaN(pente)) return pente;
-  return 6;
+  return isBow ? 20 : 6;
 };
 
 const isArmorItem = (item: any, char?: Character): boolean => {
@@ -1030,11 +1042,12 @@ const isArmorItem = (item: any, char?: Character): boolean => {
   const cat = ((item.categoria || "") as string).toLowerCase().trim();
   const n = ((item.nome || item.name || "") as string).toLowerCase().trim();
   
+  if (t === 'arma' || cat === 'arma branca' || cat === 'arma de fogo' || cat === 'arco' || cat === 'besta') return false;
   if (t === 'armadura' || t === 'armaduras' || cat === 'armadura' || cat === 'armaduras') return true;
   if (t === 'acessório' || t === 'acessorio' || t === 'acessórios' || t === 'acessorios' || cat === 'acessório' || cat === 'acessorio') return true;
   if (t === 'vestimenta' || t === 'vestimentas' || t === 'vestuário' || t === 'vestuario') return true;
   if (t === 'escudo' || t === 'escudos') return true;
-  if (item.reducaoDano !== undefined && item.reducaoDano !== null && item.reducaoDano !== "") return true;
+  if (Number(item.reducaoDano) > 0) return true;
   if (item.defesaCorpo || item.parteCorpo || item.localCorpo || item.localizacao) return true;
 
   if (char && char.armaduras) {
@@ -1065,28 +1078,17 @@ const getWeaponDisplayDano = (weapon: any, char?: Character): string => {
   const isBow = isBowItem(weapon);
 
   if (isFirearm || isBow) {
-    if (weapon.magazineAmmo && weapon.magazineAmmo.length > 0 && weapon.magazineAmmo[0].dano && weapon.magazineAmmo[0].dano !== '0' && weapon.magazineAmmo[0].dano !== 'Falta Bala') {
-      return weapon.magazineAmmo[0].dano;
-    }
-    const inv = char?.compartimentos?.flatMap((c: any) => c.itens || []) || [];
     const ammoId = isBow ? (weapon.arrowId || weapon.bulletId) : (weapon.bulletId || weapon.arrowId);
-    const loadedAmmo = inv.find((i: any) => (ammoId && i.id === ammoId) || (weapon.magazineAmmo?.[0] && (i.id === weapon.magazineAmmo[0].id || i.nome === weapon.magazineAmmo[0].nome)));
-    if (loadedAmmo && loadedAmmo.dano && loadedAmmo.dano !== '0' && loadedAmmo.dano !== 'Falta Bala') {
-      return loadedAmmo.dano;
-    }
-    if (weapon.municaoDano && weapon.municaoDano !== '0' && weapon.municaoDano !== 'Falta Bala') {
-      return weapon.municaoDano;
-    }
     if (weapon.dano && weapon.dano !== '0' && weapon.dano !== 'Sem Dano' && weapon.dano !== 'Falta Bala' && weapon.dano !== 'Falta Flecha') {
       return weapon.dano;
     }
     if (isFirearm && (!weapon.municaoCarregada || weapon.municaoCarregada <= 0)) {
-      return (weapon.dano && weapon.dano !== '0' && weapon.dano !== 'Sem Dano') ? weapon.dano : "Falta Bala";
+      return "Falta Bala";
     }
     if (isBow && !ammoId) {
-      return (weapon.dano && weapon.dano !== '0' && weapon.dano !== 'Sem Dano') ? weapon.dano : "Falta Flecha";
+      return "Falta Flecha";
     }
-    return weapon.dano || (isBow ? "1d6" : "2d6");
+    return isBow ? "1d6" : "2d6";
   }
 
   return weapon.dano || "0";
@@ -1146,6 +1148,8 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
   const [viewingCreatureId, setViewingCreatureId] = useState<string | null>(null);
   const [lootingCharId, setLootingCharId] = useState<string | null>(null);
   const [fetchedCharacters, setFetchedCharacters] = useState<Record<string, Character>>({});
+  const fetchedCharactersRef = useRef<Record<string, Character>>(fetchedCharacters);
+  fetchedCharactersRef.current = fetchedCharacters;
   
   const getEffectiveCharacter = useCallback((charId: string | null | undefined): Character | null => {
     if (!charId) return null;
@@ -1180,14 +1184,30 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
       onUpdateCharacter(updates, characterId);
     }
 
-    let mergedChar: Character | null = null;
+    const existing = fetchedCharactersRef.current[characterId] || availableCharacters.find(c => c.id === characterId) || ({} as any);
+    const mergedChar: Character = {
+      ...existing,
+      ...updates,
+      id: characterId,
+      campaignId: campaignId || existing.campaignId
+    } as Character;
+
+    fetchedCharactersRef.current = {
+      ...fetchedCharactersRef.current,
+      [characterId]: mergedChar
+    };
+
     // Also update our locally cached fetchedCharacters in state immediately and unconditionally
     setFetchedCharacters(prev => {
-      const existing = prev[characterId] || availableCharacters.find(c => c.id === characterId) || ({} as any);
-      mergedChar = { ...existing, ...updates, id: characterId, campaignId: campaignId || existing.campaignId };
+      const latestExisting = prev[characterId] || availableCharacters.find(c => c.id === characterId) || ({} as any);
       return {
         ...prev,
-        [characterId]: mergedChar
+        [characterId]: {
+          ...latestExisting,
+          ...updates,
+          id: characterId,
+          campaignId: campaignId || latestExisting.campaignId
+        }
       };
     });
     
@@ -1211,15 +1231,7 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
 
     // 3. Persist character update to backend server and cloud
     try {
-      const base = mergedChar || availableCharacters.find(c => c.id === characterId);
-      const fullChar: Character = {
-        ...(base || {}),
-        ...updates,
-        id: characterId,
-        campaignId: campaignId || base?.campaignId
-      } as Character;
-      
-      await saveCharacterToFirestore(fullChar);
+      await saveCharacterToFirestore(mergedChar);
     } catch (err) {
       console.warn("[VTTBoard] Error saving updated character:", err);
     }
@@ -1649,7 +1661,13 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
 
     if (!weapon) return;
 
-    const getQty = (it: any) => typeof it?.quantidade === 'number' ? it.quantidade : (parseInt(it?.quantidade) || (it ? 1 : 0));
+    const isBow = isBowItem(weapon);
+    const getQty = (it: any) => {
+      if (!it) return 0;
+      if (typeof it.quantidade === 'number') return it.quantidade;
+      const parsed = parseInt(it.quantidade, 10);
+      return Number.isNaN(parsed) ? 1 : parsed;
+    };
     let ammo = inventoryItems.find(i => i.id === ammoId);
     if (!ammo || getQty(ammo) <= 0) {
       ammo = inventoryItems.find(i => {
@@ -1657,12 +1675,17 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
         const lowerNome = (i.nome || "").toLowerCase();
         const isAmmoType = lowerTipo === 'munição' || lowerTipo === 'municao';
         if (!isAmmoType) return false;
+        if (isBow) {
+          if (lowerNome.includes('bala') || lowerNome.includes('cartucho')) return false;
+        } else {
+          if (lowerNome.includes('flecha') || lowerNome.includes('virote')) return false;
+        }
         return getQty(i) > 0;
       });
     }
 
     if (!ammo || getQty(ammo) <= 0) {
-      await addCombatLog(campaignId, { msg: "Você não possui munição disponível!", type: 'error' });
+      await addCombatLog(campaignId, { msg: isBow ? "Você não possui flechas disponíveis!" : "Você não possui munição disponível!", type: 'error' });
       return;
     }
 
@@ -1670,42 +1693,40 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
     if (typeof weapon.municaoCarregada === 'number' && weapon.municaoCarregada < currentMagazine.length) {
       currentMagazine = currentMagazine.slice(0, weapon.municaoCarregada);
     }
+    const legacyLoaded = typeof weapon.municaoCarregada === 'number' && weapon.municaoCarregada > 0 ? weapon.municaoCarregada : 0;
+    const effectiveLoaded = Math.max(currentMagazine.length, legacyLoaded);
     const maxCapacity = getMaxCapacity(weapon);
     
-    if (currentMagazine.length >= maxCapacity) {
-      await addCombatLog(campaignId, { msg: "O pente já está cheio!", type: 'error' });
+    if (effectiveLoaded >= maxCapacity) {
+      await addCombatLog(campaignId, { msg: isBow ? "A aljava/arco já está com capacidade máxima!" : "O pente já está cheio!", type: 'error' });
       return;
     }
 
-    const isBow = isBowItem(weapon);
     const amountToLoad = 1;
     const charUpdates: any = {};
     const ammoToAdd = Array.from({ length: amountToLoad }, () => ({ 
       ...ammo as any, 
       id: generateId(), 
-      dano: ammo.dano || weapon.dano || (isBow ? '1d6' : '2d6'),
       quantidade: 1 
     }));
     const newMagazine = [...currentMagazine, ...ammoToAdd];
 
     const updatedWeaponProps = {
       ...weapon,
-      municaoCarregada: newMagazine.length,
+      municaoCarregada: effectiveLoaded + amountToLoad,
       magazineAmmo: newMagazine,
-      bulletId: ammo.id,
-      arrowId: ammo.id,
+      bulletId: !isBow ? ammo.id : undefined,
+      arrowId: isBow ? ammo.id : undefined,
       corte: Number(ammo.corte) || 0,
       perfuracao: Number(ammo.perfuracao) || 0,
       impacto: Number(ammo.impacto) || 0,
-      resistencia: Number(ammo.resistencia) || 0,
-      dano: ammo.dano || weapon.dano || (isBow ? "1d6" : "2d6"),
-      municaoDano: ammo.dano || weapon.municaoDano
+      resistencia: Number(ammo.resistencia) || 0
     };
 
     // Update weapon
     charUpdates.armas = char.armas.map(w => w.id === weaponId ? updatedWeaponProps : w);
     
-    // Update ammo quantity in compartments
+    // Update ammo quantity in compartments (keep item at quantity 0)
     charUpdates.compartimentos = char.compartimentos.map(comp => ({
       ...comp,
       itens: comp.itens.map(it => {
@@ -1720,7 +1741,7 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
     }));
 
     await updateCharacterLocalAndRemote(char.id, charUpdates);
-    await addCombatLog(campaignId, { msg: `${char.nome} recarregou 1 munição (${ammo.nome}) em ${weapon.nome}.`, type: 'info' });
+    await addCombatLog(campaignId, { msg: `${char.nome} recarregou 1 ${isBow ? 'flecha' : 'munição'} (${ammo.nome}) em ${weapon.nome}.`, type: 'info' });
   };
 
   const handleMaintenance = async (charId: string, weaponId: string) => {
@@ -1763,7 +1784,13 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
 
     if (!weapon) return;
 
-    const getQty = (it: any) => typeof it?.quantidade === 'number' ? it.quantidade : (parseInt(it?.quantidade) || (it ? 1 : 0));
+    const isBow = isBowItem(weapon);
+    const getQty = (it: any) => {
+      if (!it) return 0;
+      if (typeof it.quantidade === 'number') return it.quantidade;
+      const parsed = parseInt(it.quantidade, 10);
+      return Number.isNaN(parsed) ? 1 : parsed;
+    };
     let ammo = inventoryItems.find(i => i.id === ammoId);
     if (!ammo || getQty(ammo) <= 0) {
       ammo = inventoryItems.find(i => {
@@ -1771,12 +1798,17 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
         const lowerNome = (i.nome || "").toLowerCase();
         const isAmmoType = lowerTipo === 'munição' || lowerTipo === 'municao';
         if (!isAmmoType) return false;
+        if (isBow) {
+          if (lowerNome.includes('bala') || lowerNome.includes('cartucho')) return false;
+        } else {
+          if (lowerNome.includes('flecha') || lowerNome.includes('virote')) return false;
+        }
         return getQty(i) > 0;
       });
     }
 
     if (!ammo || getQty(ammo) <= 0) {
-      await addCombatLog(campaignId, { msg: "Você não possui munição disponível!", type: 'error' });
+      await addCombatLog(campaignId, { msg: isBow ? "Você não possui flechas disponíveis!" : "Você não possui munição disponível!", type: 'error' });
       return;
     }
 
@@ -1784,44 +1816,42 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
     if (typeof weapon.municaoCarregada === 'number' && weapon.municaoCarregada < currentMagazine.length) {
       currentMagazine = currentMagazine.slice(0, weapon.municaoCarregada);
     }
+    const legacyLoaded = typeof weapon.municaoCarregada === 'number' && weapon.municaoCarregada > 0 ? weapon.municaoCarregada : 0;
+    const effectiveLoaded = Math.max(currentMagazine.length, legacyLoaded);
     const maxCapacity = getMaxCapacity(weapon);
     
-    if (currentMagazine.length >= maxCapacity) {
-      await addCombatLog(campaignId, { msg: "O pente já está cheio!", type: 'error' });
+    if (effectiveLoaded >= maxCapacity) {
+      await addCombatLog(campaignId, { msg: isBow ? "A aljava/arco já está com capacidade máxima!" : "O pente já está cheio!", type: 'error' });
       return;
     }
 
-    const isBow = isBowItem(weapon);
-    const needed = maxCapacity - currentMagazine.length;
+    const needed = maxCapacity - effectiveLoaded;
     const amountToLoad = Math.min(getQty(ammo), needed);
     
     const charUpdates: any = {};
     const ammoToAdd = Array.from({ length: amountToLoad }, () => ({ 
       ...ammo as any, 
       id: generateId(), 
-      dano: ammo.dano || weapon.dano || (isBow ? '1d6' : '2d6'),
       quantidade: 1 
     }));
     const newMagazine = [...currentMagazine, ...ammoToAdd];
 
     const updatedWeaponProps = {
       ...weapon,
-      municaoCarregada: newMagazine.length,
+      municaoCarregada: effectiveLoaded + amountToLoad,
       magazineAmmo: newMagazine,
-      bulletId: ammo.id,
-      arrowId: ammo.id,
+      bulletId: !isBow ? ammo.id : undefined,
+      arrowId: isBow ? ammo.id : undefined,
       corte: Number(ammo.corte) || 0,
       perfuracao: Number(ammo.perfuracao) || 0,
       impacto: Number(ammo.impacto) || 0,
-      resistencia: Number(ammo.resistencia) || 0,
-      dano: ammo.dano || weapon.dano || (isBow ? "1d6" : "2d6"),
-      municaoDano: ammo.dano || weapon.municaoDano
+      resistencia: Number(ammo.resistencia) || 0
     };
 
     // Update weapon
     charUpdates.armas = char.armas.map(w => w.id === weaponId ? updatedWeaponProps : w);
     
-    // Update ammo quantity in compartments
+    // Update ammo quantity in compartments (keep item at quantity 0)
     charUpdates.compartimentos = char.compartimentos.map(comp => ({
       ...comp,
       itens: comp.itens.map(it => {
@@ -1836,7 +1866,7 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
     }));
 
     await updateCharacterLocalAndRemote(char.id, charUpdates);
-    await addCombatLog(campaignId, { msg: `${char.nome} recarregou completamente "${weapon.nome}" (${amountToLoad} munições).`, type: 'info' });
+    await addCombatLog(campaignId, { msg: `${char.nome} recarregou completamente "${weapon.nome}" (${amountToLoad} ${isBow ? 'flechas' : 'munições'}).`, type: 'info' });
   };
 
   const [clipBoardItem, setClipBoardItem] = useState<{item: any, sourceId: string, charId: string, type: 'cut' | 'copy'} | null>(null);
@@ -2645,12 +2675,11 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
             ...weapon, 
             ...actionOrWeapon,
             type: 'weapon',
-            dano: (actionOrWeapon.dano && actionOrWeapon.dano !== '0' && actionOrWeapon.dano !== 'Falta Bala' && actionOrWeapon.dano !== 'Falta Flecha') 
-              ? actionOrWeapon.dano 
-              : (weapon.dano && weapon.dano !== '0' && weapon.dano !== 'Sem Dano') 
-                ? weapon.dano 
-                : (weapon.municaoDano || actionOrWeapon.municaoDano || (isBowItem(weapon) ? '1d6' : isFirearmItem(weapon) ? '2d6' : '1d6')),
-            municaoDano: actionOrWeapon.municaoDano || weapon.municaoDano,
+            dano: (weapon.dano && weapon.dano !== '0' && weapon.dano !== 'Sem Dano' && weapon.dano !== 'Falta Bala' && weapon.dano !== 'Falta Flecha')
+              ? weapon.dano
+              : (actionOrWeapon.dano && actionOrWeapon.dano !== '0' && actionOrWeapon.dano !== 'Falta Bala' && actionOrWeapon.dano !== 'Falta Flecha')
+                ? actionOrWeapon.dano
+                : (isBowItem(weapon) ? '1d6' : isFirearmItem(weapon) ? '2d6' : '1d6'),
             bulletId: actionOrWeapon.bulletId || weapon.bulletId,
             arrowId: actionOrWeapon.arrowId || weapon.arrowId,
             corte: actionOrWeapon.corte !== undefined ? actionOrWeapon.corte : weapon.corte,
@@ -2681,12 +2710,8 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
           (action.arrowId && i.id === action.arrowId) ||
           (actingBullet && (i.id === actingBullet.id || i.nome === actingBullet.nome))
         );
-        if (foundAmmo) {
-          if (!actingBullet) {
-            actingBullet = { ...foundAmmo };
-          } else if (!actingBullet.dano || actingBullet.dano === '0') {
-            actingBullet.dano = foundAmmo.dano;
-          }
+        if (foundAmmo && !actingBullet) {
+          actingBullet = { ...foundAmmo };
         }
       }
 
@@ -2924,7 +2949,7 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
       }
 
       // 5. Accuracy Test
-      let baseAcerto = typeof actionOrWeapon.acerto === 'number' ? actionOrWeapon.acerto : parseInt(actionOrWeapon.acerto) || 12;
+      let baseAcerto = typeof action.acerto === 'number' ? action.acerto : parseInt(action.acerto) || 12;
       if (chosenSpecificLimb) {
         baseAcerto += 2; // Choosing a specific limb increases the needed roll result by +2
       }
@@ -2965,8 +2990,8 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
     const isRangedOrMagic = 
       ['projetil', 'feitiço', 'elemental', 'magia negra'].some(t => attackType.toLowerCase().includes(t.toLowerCase())) ||
       ['arco', 'besta', 'projetil', 'arremesso', 'shuriken', 'fogo', 'arma de fogo', 'pistola', 'mosquete', 'rifle'].some(t => {
-        const cat = (actionOrWeapon.categoria || "").toLowerCase();
-        const nome = (actionOrWeapon.nome || actionOrWeapon.name || "").toLowerCase();
+        const cat = (action.categoria || "").toLowerCase();
+        const nome = (action.nome || action.name || "").toLowerCase();
         return cat.includes(t) || nome.includes(t);
       });
 
@@ -3040,11 +3065,11 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
     }
 
     // Active Defense (Weapon Block)
-    const isFirearmWeapon = isFirearmItem(actionOrWeapon);
-    const isBowWeapon = isBowItem(actionOrWeapon);
+    const isFirearmWeapon = isFirearmItem(action);
+    const isBowWeapon = isBowItem(action);
     const isMagic = ['feitiço', 'elemental', 'magia negra', 'magia'].some(t => attackType.toLowerCase().includes(t.toLowerCase())) ||
-                    (actionOrWeapon?.tipo || "").toLowerCase() === 'magia' ||
-                    (actionOrWeapon?.tipo || "").toLowerCase() === 'habilidade';
+                    (action?.tipo || "").toLowerCase() === 'magia' ||
+                    (action?.tipo || "").toLowerCase() === 'habilidade';
 
     let canWeaponBlock = true;
     let weaponBlockDisallowedReason = "";
@@ -3062,10 +3087,10 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
     }
 
     if (canWeaponBlock && target.isDefending && target.defenseType === 'Weapon') {
-      const defWeapon = targetChar ? [...targetChar.armas, ...targetChar.compartimentos.flatMap(c => c.itens)].find(i => i.id === target.defenseWeaponId) : null;
+      const defWeapon = targetChar ? [...targetChar.armas, ...(targetChar.armaduras || []), ...targetChar.compartimentos.flatMap(c => c.itens)].find(i => i.id === target.defenseWeaponId) : null;
       const defWeaponName = (defWeapon?.nome || "").toLowerCase();
-      const attackerWeaponName = (actionOrWeapon?.nome || actionOrWeapon?.name || "").toLowerCase();
-      const attackerWeaponCat = (actionOrWeapon?.categoria || "").toLowerCase();
+      const attackerWeaponName = (action?.nome || action?.name || "").toLowerCase();
+      const attackerWeaponCat = (action?.categoria || "").toLowerCase();
 
       // 1. Lance check (Spears can only parry if attacker is >= 2 meters away)
       const isSpear = defWeaponName.includes("lança") || defWeaponName.includes("lanca");
@@ -3103,7 +3128,7 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
         targetDefenseDiceTotal = defR.total;
 
         if (defR.total >= attackerRawDiceTotal + 3) {
-          const defWeapon = targetChar ? [...targetChar.armas, ...targetChar.compartimentos.flatMap(c => c.itens)].find(i => i.id === target.defenseWeaponId) : null;
+          const defWeapon = targetChar ? [...targetChar.armas, ...(targetChar.armaduras || []), ...targetChar.compartimentos.flatMap(c => c.itens)].find(i => i.id === target.defenseWeaponId) : null;
           let defCompLevel = 0;
           let defCompResist = 0;
           if (defWeapon) {
@@ -3181,12 +3206,13 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
     let damageFormula = "";
     let dmgDiceRolls: number[] = [];
     
-    // Improved parseAndRollDice logic for VTT
+    let dmgDetailedRolls: { val: number; sides: number }[] = [];
     const rollDano = (formula: string) => {
       const danoStr = (formula || "1d4").toString().toLowerCase().replace(/\s+/g, "").replace(/-/g, "+-");
       const parts = danoStr.split('+').filter(p => p.length > 0);
       let total = 0;
       let rolls: number[] = [];
+      let detailedRolls: { val: number; sides: number }[] = [];
       parts.forEach(part => {
         const isNegative = part.startsWith('-');
         const cleanPart = isNegative ? part.substring(1) : part;
@@ -3196,15 +3222,15 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
           const dSides = parseInt(dSidesStr) || 4;
           for (let i = 0; i < dNum; i++) {
             const r = randomInt(1, dSides);
-            if (isNegative) { total -= r; rolls.push(-r); }
-            else { total += r; rolls.push(r); }
+            if (isNegative) { total -= r; rolls.push(-r); detailedRolls.push({ val: -r, sides: dSides }); }
+            else { total += r; rolls.push(r); detailedRolls.push({ val: r, sides: dSides }); }
           }
         } else {
           const val = parseInt(part) || 0;
           total += val;
         }
       });
-      return { total, rolls };
+      return { total, rolls, detailedRolls };
     };
 
     // Calculate scaling bonus: spells use INT, weapons use their atributoBase
@@ -3220,6 +3246,9 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
         else if (attr === "Ritual") statKey = "RIT";
       }
       scalingBonus = calculateWeaponDamageBonus(action as any, attackerChar.stats[statKey] || 0) || 0;
+      if (!action.escola && !isFirearm && statKey === "FOR") {
+        scalingBonus += getEthnicityStrengthDamageBonus(attackerChar.etnia);
+      }
     }
     if (isFirearm) {
       scalingBonus = 0; // Armas de fogo não possuem bônus de escala de atributos!
@@ -3255,6 +3284,7 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
       } else {
         const rollRes = rollDano(effectiveDanoFormula);
         dmgDiceRolls = rollRes.rolls;
+        dmgDetailedRolls = rollRes.detailedRolls;
         damage = rollRes.total + scalingBonus;
         damageFormula = `${effectiveDanoFormula} (${rollRes.total}) + Escala ${scalingBonus}`;
       }
@@ -3394,7 +3424,7 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
       await addCombatLog(campaignId, { 
         msg: `${attacker.name} atingiu ${target.name} no(a) ${locationName}! ${damage} de dano [${damageFormula}].${defenseLog}${effectInfo}`, 
         type: 'success',
-        rolls: dmgDiceRolls.map(v => ({val:v, sides:8})), // Example sides if needed or pass full info
+        rolls: dmgDetailedRolls,
         location: locationName,
         locationRoll: locRoll
       });
@@ -3502,7 +3532,7 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
 
     // 8. Durability Decay Processing
     if (attackerChar) {
-      const item = [...attackerChar.armas, ...attackerChar.catalisadores, ...attackerChar.compartimentos.flatMap(c => c.itens)].find(i => i.id === actionOrWeapon.id || i.id === action.id || (i.nome && i.nome === (actionOrWeapon.nome || actionOrWeapon.name)));
+      const item = [...attackerChar.armas, ...attackerChar.catalisadores, ...attackerChar.compartimentos.flatMap(c => c.itens)].find(i => i.id === action.id || i.id === actionOrWeapon.id);
       if (item) {
         let updatedArmas = [...attackerChar.armas];
         let updatedCatalisadores = [...attackerChar.catalisadores];
@@ -3514,6 +3544,7 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
           let errorMsg: string | null = null;
           let degradeMsg: string | null = null;
 
+          let consumedFromMagazine = false;
           // Firearms always lose 1 point per shot; others (like bows) lose if attackerWeaponDurabilityDown is true
           charUpdates.armas = attackerChar.armas.map(w => {
             if (w.id === item.id) {
@@ -3543,8 +3574,10 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
               if (newMag.length > 0) {
                 newMag = newMag.slice(1);
                 newMunCarregada = newMag.length;
+                consumedFromMagazine = true;
               } else if (newMunCarregada > 0) {
                 newMunCarregada = Math.max(0, newMunCarregada - 1);
+                consumedFromMagazine = true;
               }
 
               return { 
@@ -3558,7 +3591,7 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
             return w;
           });
 
-          if (isBow && action.arrowId && attackerChar?.compartimentos) {
+          if (isBow && !consumedFromMagazine && action.arrowId && attackerChar?.compartimentos) {
             charUpdates.compartimentos = attackerChar.compartimentos.map(c => ({
               ...c,
               itens: c.itens.map(it => {
@@ -3661,21 +3694,21 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
           }
 
           // Quantity consumption for throwables/bows (if categorized as such)
-          const nameLowerStr = (actionOrWeapon.nome || "").toLowerCase();
-          const categoryLower = (actionOrWeapon.categoria || "").toLowerCase();
-          const isConsumable = actionOrWeapon.quantidade !== undefined;
+          const nameLowerStr = (action.nome || "").toLowerCase();
+          const categoryLower = (action.categoria || "").toLowerCase();
+          const isConsumable = action.quantidade !== undefined;
           const isDistance = nameLowerStr.includes('arremesso') || nameLowerStr.includes('shuriken') || 
                            categoryLower.includes('projetil') || categoryLower.includes('arco') || categoryLower.includes('besta');
 
           if (isConsumable && isDistance) {
-            charUpdates.armas = (charUpdates.armas || attackerChar.armas).map(w => w.id === actionOrWeapon.id ? { ...w, quantidade: Math.max(0, (w.quantidade || 1) - 1) } : w);
+            charUpdates.armas = (charUpdates.armas || attackerChar.armas).map(w => w.id === action.id ? { ...w, quantidade: Math.max(0, (w.quantidade || 1) - 1) } : w);
             
             // Check compartments if not in weapons
-            const inWeapons = attackerChar.armas.some(w => w.id === actionOrWeapon.id);
+            const inWeapons = attackerChar.armas.some(w => w.id === action.id);
             if (!inWeapons) {
               charUpdates.compartimentos = (charUpdates.compartimentos || attackerChar.compartimentos).map(c => ({
                 ...c,
-                itens: c.itens.map(i => i.id === actionOrWeapon.id ? { ...i, quantidade: Math.max(0, ((i as any).quantidade || 1) - 1) } : i)
+                itens: c.itens.map(i => i.id === action.id ? { ...i, quantidade: Math.max(0, ((i as any).quantidade || 1) - 1) } : i)
               }));
             }
           }
@@ -6475,7 +6508,7 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
                 const inventoryItems = attackerChar?.compartimentos?.flatMap(c => c.itens || []) || [];
                 const inventoryWeapons = inventoryItems.filter(i => {
                   if (isArmorItem(i, attackerChar)) return false;
-                  if ((i as any).reducaoDano !== undefined && (i as any).reducaoDano !== null && (i as any).reducaoDano !== "") return false;
+                  if (Number((i as any).reducaoDano) > 0) return false;
                   const t = ((i as any).tipo || "").toLowerCase().trim();
                   const cat = ((i as any).categoria || "").toLowerCase().trim();
                   if (['munição', 'municao', 'geral', 'consumível', 'consumivel', 'utilitário', 'utilitario', 'armadura', 'armaduras', 'acessório', 'acessorio', 'escudo', 'escudos', 'vestimenta', 'vestuário'].includes(t)) return false;
@@ -6777,7 +6810,6 @@ export const VTTBoard: React.FC<VTTBoardProps> = React.memo(({
                                 impacto: Number(selectedOrLoadedAmmo?.impacto ?? ammoSelectWeapon.impacto) || 0,
                                 resistencia: Number(selectedOrLoadedAmmo?.resistencia ?? ammoSelectWeapon.resistencia) || 0,
                                 dano: ammoSelectWeapon.dano || (isBowItem(ammoSelectWeapon) ? "1d6" : "2d6"),
-                                municaoDano: ammoSelectWeapon.dano,
                                 bulletId: isFirearmItem(ammoSelectWeapon) ? (selectedOrLoadedAmmo?.id || ammoSelectWeapon.bulletId) : undefined,
                                 arrowId: isBowItem(ammoSelectWeapon) ? (selectedOrLoadedAmmo?.id || ammoSelectWeapon.arrowId) : undefined
                               };

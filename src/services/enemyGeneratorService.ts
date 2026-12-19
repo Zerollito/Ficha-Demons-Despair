@@ -7,6 +7,7 @@ import { ITEMS_LIBRARY } from '../data/items';
 import { Scale } from '../rules/combatRules';
 import { randomInt, randomElement, secureRandom } from '../lib/random';
 import { isFirearmItem, isBowItem } from './characterService';
+import { ETHNICITIES } from '../rules/ethnicityRules';
 
 export type EnemyDifficulty = 'fraco' | 'base' | 'forte';
 export type EnemyType = 'mago' | 'corpo_a_corpo' | 'atirador';
@@ -204,9 +205,9 @@ export class EnemyGeneratorService {
     enemy.manaAtual = getManaMaxima(enemy.stats.APR);
     enemy.sanidadeAtual = getSanidadeMaxima(enemy.stats.MEN);
     
-    // Set Appearance / Etnia randomly
-    const localEtnias = ['Humano', 'Vilae', 'Elder'];
-    enemy.etnia = randomElement(localEtnias);
+    // Set Appearance / Etnia randomly from official ethnicities
+    const officialEthnicities = ETHNICITIES.filter(e => e.id !== 'custom').map(e => e.name);
+    enemy.etnia = randomElement(officialEthnicities) || 'Nativos de Goundospauh';
 
     // 1 to 2 weapons with individual materials
     const numWeapons = randomInt(1, 2);
@@ -265,8 +266,17 @@ export class EnemyGeneratorService {
           hasRanged = true;
           weapon.categoria = isFirearm ? 'Arma de Fogo' : 'Arco';
           if (isFirearm) {
-            weapon.municaoTotal = randomInt(6, 12);
-            weapon.municaoCarregada = 6;
+            const lowerFormula = (formulaKey || weapon.nome || '').toLowerCase();
+            if (lowerFormula.includes('flintlock')) {
+              weapon.municaoTotal = 1;
+            } else if (lowerFormula.includes('espingarda dupla')) {
+              weapon.municaoTotal = 2;
+            } else if (lowerFormula.includes('revólver') || lowerFormula.includes('revolver')) {
+              weapon.municaoTotal = 6;
+            } else {
+              weapon.municaoTotal = randomInt(6, 12);
+            }
+            weapon.municaoCarregada = weapon.municaoTotal;
             weapon.durabilidadeMaxUtil = weapon.maxDurabilidade;
           } else {
             weapon.municaoTotal = 1;
@@ -298,7 +308,7 @@ export class EnemyGeneratorService {
 
     // Initial weight tracking
     let currentWeight = 0;
-    const maxWeight = 300 + (enemy.stats.RES * 5);
+    const maxWeight = 200 + (enemy.stats.RES * 5);
 
     // Recalculate weight from initial items
     enemy.compartimentos.forEach(comp => {
@@ -434,7 +444,7 @@ export class EnemyGeneratorService {
         const ammoPeso = isFirearm ? 0.1 : 0.5;
         const ammoVolume = isFirearm ? 0.3 : 0.9;
         const ammoCount = randomInt(24, 36);
-        const ammoDano = weapon.dano && weapon.dano !== '0' ? weapon.dano : (isFirearm ? '3d8' : '2d6');
+        const weaponDano = weapon.dano && weapon.dano !== '0' ? weapon.dano : (isFirearm ? '3d8' : '2d6');
 
         const ammoItem: Item = {
           id: ammoId,
@@ -450,7 +460,6 @@ export class EnemyGeneratorService {
           perfuracao: Math.max(1, ammoMat.perfuracao.fisico || 1),
           impacto: ammoMat.impacto.fisico,
           resistencia: ammoMat.resistencia.fisico,
-          dano: ammoDano,
           descricao: isFirearm 
             ? `Balas de ${ammoMat.nome} compatíveis com armas de fogo.` 
             : `Flechas balanceadas com ponta de ${ammoMat.nome}.`,
@@ -467,7 +476,6 @@ export class EnemyGeneratorService {
         weapon.durabilidadeMaxUtil = weapon.maxDurabilidade || 10;
         weapon.durabilidade = weapon.maxDurabilidade || 10;
         weapon.categoria = isFirearm ? 'Arma de Fogo' : 'Arco';
-        weapon.municaoDano = ammoDano;
         if (isFirearm) {
           weapon.bulletId = ammoId;
         } else {
@@ -476,19 +484,18 @@ export class EnemyGeneratorService {
         weapon.magazineAmmo = Array.from({ length: loadedQty }, () => ({
           id: ammoId,
           nome: ammoNome,
-          dano: ammoDano,
           corte: ammoItem.corte,
           perfuracao: ammoItem.perfuracao,
           impacto: ammoItem.impacto,
           resistencia: ammoItem.resistencia,
           efeito: ammoItem.efeito
         }));
-        // Weapon attack levels directly reflect loaded ammo
+        // Weapon attack levels directly reflect loaded ammo; damage stays on the weapon
         weapon.corte = ammoItem.corte;
         weapon.perfuracao = ammoItem.perfuracao;
         weapon.impacto = ammoItem.impacto;
         weapon.resistencia = ammoItem.resistencia;
-        weapon.dano = ammoDano;
+        weapon.dano = weaponDano;
       });
     }
   }
@@ -497,7 +504,7 @@ export class EnemyGeneratorService {
     const sets = [
       { 
         nome: 'Couro', 
-        rd: -1,
+        rd: 1,
         parts: [
           { nome: 'Peitoral parcial', peso: 30, vol: 10, member: 'Tronco' },
           { nome: 'Braçadeiras', peso: 5, vol: 6, member: 'Braços' },
@@ -506,7 +513,7 @@ export class EnemyGeneratorService {
       },
       { 
         nome: 'Simples', 
-        rd: -3,
+        rd: 3,
         parts: [
           { nome: 'Capacete', peso: 30, vol: 4, member: 'Cabeça' },
           { nome: 'Peitoral parcial', peso: 50, vol: 10, member: 'Tronco' },
@@ -516,7 +523,7 @@ export class EnemyGeneratorService {
       },
       { 
         nome: 'Malha', 
-        rd: -2,
+        rd: 2,
         isMalha: true,
         parts: [
           { nome: 'Manto de malha', peso: 30, vol: 4, member: 'Tronco' }
@@ -524,7 +531,7 @@ export class EnemyGeneratorService {
       },
       { 
         nome: 'Placas', 
-        rd: -5,
+        rd: 5,
         isPlacas: true,
         parts: [
           { nome: 'Peitoral de placas', peso: 70, vol: 15, member: 'Tronco' },

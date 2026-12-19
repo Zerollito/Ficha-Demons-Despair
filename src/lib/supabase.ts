@@ -34,6 +34,35 @@ export const normalizeSupabaseUrl = (url: string): string => {
   return clean;
 };
 
+export const unwrapNestedData = (raw: any): any => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const layers: Record<string, any>[] = [];
+  let current: any = raw;
+  let depth = 0;
+  while (current && typeof current === 'object' && !Array.isArray(current) && depth < 12) {
+    const { data: nested, ...rest } = current;
+    layers.push(rest);
+    if (typeof nested === 'string') {
+      try {
+        const parsed = JSON.parse(nested);
+        current = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+      } catch {
+        current = null;
+      }
+    } else if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      current = nested;
+    } else {
+      current = null;
+    }
+    depth++;
+  }
+  const result: Record<string, any> = {};
+  for (let i = layers.length - 1; i >= 0; i--) {
+    Object.assign(result, layers[i]);
+  }
+  return result;
+};
+
 export const generateRandomUuid = (): string => {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
     try {
@@ -80,8 +109,6 @@ export const getDeterministicUuid = (input: string): string => {
 
 export const STANDARD_LOCAL_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9.CRXP1A7WOeoJeXxjNni43kdQwgnWNRebZhBc_4bXn6U";
 export const DEFAULT_LOCAL_ANON_KEY = STANDARD_LOCAL_ANON_KEY;
-export const STANDARD_LOCAL_SERVICE_ROLE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImV4cCI6MTk4MzgxMjk5Nn0.EGIM7JyUXp7fZ83VvlN-BRwsPIgtcqbyUTR21s-TqF4";
-export const LOCAL_SERVICE_ROLE_KEY = STANDARD_LOCAL_SERVICE_ROLE_KEY;
 
 export const getSupabaseConfig = () => {
   let savedUrl = typeof window !== 'undefined' ? localStorage.getItem('supabase_custom_url') : null;
@@ -794,23 +821,6 @@ class ResilientQueryBuilder {
           8000
         )) as any;
 
-        // If 401/403/RLS on local or domain proxy (e.g. session via /api/auth/login), retry with local service_role key
-        if (error && (status === 401 || status === 403 || error.code === '42501' || String(error.message || '').toLowerCase().includes('permission')) && isLocalUrl(currentConfig.url)) {
-          try {
-            const adminClient = createClient(currentConfig.url, LOCAL_SERVICE_ROLE_KEY, {
-              auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
-            });
-            const adminRes = (await withTimeout(
-              adminClient.from(this.table).upsert(values),
-              8000
-            )) as any;
-            if (!adminRes.error) {
-              data = adminRes.data;
-              error = null;
-            }
-          } catch {}
-        }
-
         if (error) {
           lastError = error;
           checkSupabaseError(error, status);
@@ -882,21 +892,6 @@ class ResilientQueryBuilder {
                       .eq(column, value),
                     8000
                   )) as any;
-                  if (error && (status === 401 || status === 403 || error.code === '42501') && isLocalUrl(currentConfig.url)) {
-                    try {
-                      const adminClient = createClient(currentConfig.url, LOCAL_SERVICE_ROLE_KEY, {
-                        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
-                      });
-                      const adminRes = (await withTimeout(
-                        adminClient.from(this.table).update(cleanValues).eq(column, value),
-                        8000
-                      )) as any;
-                      if (!adminRes.error) {
-                        data = adminRes.data;
-                        error = null;
-                      }
-                    } catch {}
-                  }
                   if (error) {
                     checkSupabaseError(error, status);
                   }
@@ -963,21 +958,6 @@ class ResilientQueryBuilder {
                       .eq(column, value),
                     8000
                   )) as any;
-                  if (error && (status === 401 || status === 403 || error.code === '42501') && isLocalUrl(currentConfig.url)) {
-                    try {
-                      const adminClient = createClient(currentConfig.url, LOCAL_SERVICE_ROLE_KEY, {
-                        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
-                      });
-                      const adminRes = (await withTimeout(
-                        adminClient.from(this.table).delete().eq(column, value),
-                        8000
-                      )) as any;
-                      if (!adminRes.error) {
-                        data = adminRes.data;
-                        error = null;
-                      }
-                    } catch {}
-                  }
                   if (error) {
                     checkSupabaseError(error, status);
                   }
@@ -1059,34 +1039,6 @@ class ResilientQueryBuilder {
           }
 
           let { data, error, status } = (await withTimeout(builder, 8000)) as any;
-
-          // If standard query failed or returned empty in local URL, try service_role admin client to bypass RLS
-          if ((!data || (Array.isArray(data) && data.length === 0) || error) && isLocalUrl(currentConfig.url)) {
-            try {
-              const adminClient = createClient(currentConfig.url, LOCAL_SERVICE_ROLE_KEY, {
-                auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
-              });
-              let adminBuilder: any = adminClient.from(this.table).select('*');
-              for (const f of this.filters) {
-                if (f.operator === '==') adminBuilder = adminBuilder.eq(f.column, f.value);
-                else if (f.operator === 'in') adminBuilder = adminBuilder.in(f.column, f.value);
-              }
-              for (const orFilter of this.orFilters) {
-                adminBuilder = adminBuilder.or(orFilter);
-              }
-              if (this.orderField) {
-                adminBuilder = adminBuilder.order(this.orderField, { ascending: this.orderAscending });
-              }
-              if (this.limitCount !== null) adminBuilder = adminBuilder.limit(this.limitCount);
-              if (this.isSingle) adminBuilder = adminBuilder.single();
-
-              const { data: adminData, error: adminErr } = (await withTimeout(adminBuilder, 8000)) as any;
-              if (!adminErr && adminData) {
-                data = adminData;
-                error = null;
-              }
-            } catch (adminE) {}
-          }
 
           if (error) {
             checkSupabaseError(error, status);
@@ -1378,14 +1330,11 @@ export const forceSyncAndRestoreByEmail = async (
   let countLocal = 0;
   let remoteError: string | null = null;
 
-  const LOCAL_SERVICE_ROLE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImV4cCI6MTk4MzgxMjk5Nn0.EGIM7JyUXp7fZ83VvlN-BRwsPIgtcqbyUTR21s-TqF4";
-
-  // 1. TENTAR BUSCA NA TABELA 'characters' DO SUPABASE (COM CLIENTE ATUAL OU FALLBACK SERVICE ROLE)
+  // 1. TENTAR BUSCA NA TABELA 'characters' DO SUPABASE
   if (realSupabaseClient) {
     try {
       let remoteChars: any[] | null = null;
       
-      // Tentativa 1: Cliente Supabase padrão
       const { data: standardData, error: standardErr } = await realSupabaseClient
         .from('characters')
         .select('*');
@@ -1395,25 +1344,6 @@ export const forceSyncAndRestoreByEmail = async (
         remoteError = standardErr.message || String(standardErr);
       } else if (Array.isArray(standardData)) {
         remoteChars = standardData;
-      }
-
-      // Tentativa 2: Se deu erro de permissão (ex: permission denied) ou retornou vazio e estamos em URL local/custom, tentar chave administrativa (service_role)
-      if ((!remoteChars || remoteChars.length === 0 || standardErr) && isLocalUrl(currentConfig.url)) {
-        try {
-          const adminClient = createClient(currentConfig.url, LOCAL_SERVICE_ROLE_KEY, {
-            auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
-          });
-          const { data: adminData, error: adminErr } = await adminClient.from('characters').select('*');
-          if (!adminErr && Array.isArray(adminData) && adminData.length > 0) {
-            console.log(`🔑 [ForceSync] Recuperadas ${adminData.length} fichas via chave administrativa local (RLS contornado)!`);
-            remoteChars = adminData;
-            remoteError = null;
-          } else if (adminErr) {
-            console.warn("⚠️ [ForceSync] Tentativa com service_role também retornou erro:", adminErr.message || adminErr);
-          }
-        } catch (adminTryErr) {
-          console.warn("⚠️ [ForceSync] Erro ao instanciar cliente admin:", adminTryErr);
-        }
       }
 
       const deletedBlacklist: Set<string> = (() => {
@@ -1430,14 +1360,8 @@ export const forceSyncAndRestoreByEmail = async (
         const charsToUpdateInCloud: any[] = [];
 
         for (const row of remoteChars) {
-          let charData: any = {};
-          if (typeof row.data === 'string') {
-            try { charData = JSON.parse(row.data); } catch (e) { charData = {}; }
-          } else if (row.data && typeof row.data === 'object') {
-            charData = { ...row.data };
-          }
-
-          const charId = row.id || charData.id;
+          const flatRow = unwrapNestedData(row);
+          const charId = row.id || flatRow.id;
           if (!charId || deletedBlacklist.has(charId)) {
             // Se a ficha foi deletada pelo usuário mas ainda existe no banco remoto, limpa do servidor
             if (charId && deletedBlacklist.has(charId) && realSupabaseClient) {
@@ -1446,8 +1370,8 @@ export const forceSyncAndRestoreByEmail = async (
             continue;
           }
 
-          const candidateName = charData.nome || row.nome || row.name || '';
-          const rowEmail = (row.user_email || charData.userEmail || charData.user_email || '').trim().toLowerCase();
+          const candidateName = flatRow.nome || row.nome || row.name || '';
+          const rowEmail = (row.user_email || flatRow.userEmail || flatRow.user_email || '').trim().toLowerCase();
 
           // Critério estrito email-first:
           const isMatchEmail = Boolean(activeEmail && rowEmail && rowEmail === activeEmail);
@@ -1457,8 +1381,7 @@ export const forceSyncAndRestoreByEmail = async (
               seenCharIds.add(charId);
 
               const sanitizedChar = {
-                ...row,
-                ...charData,
+                ...flatRow,
                 id: charId,
                 nome: candidateName || "Personagem",
                 userId: activeUserId || activeEmail,
@@ -1520,24 +1443,9 @@ export const forceSyncAndRestoreByEmail = async (
         remoteCamps = campData;
       }
 
-      if ((!remoteCamps || remoteCamps.length === 0 || campErr) && isLocalUrl(currentConfig.url)) {
-        try {
-          const adminClient = createClient(currentConfig.url, LOCAL_SERVICE_ROLE_KEY, {
-            auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
-          });
-          const { data: adminCamps } = await adminClient.from('campaigns').select('*');
-          if (Array.isArray(adminCamps) && adminCamps.length > 0) remoteCamps = adminCamps;
-        } catch (e) {}
-      }
-
       if (remoteCamps && Array.isArray(remoteCamps)) {
         for (const row of remoteCamps) {
-          let cData: any = {};
-          if (typeof row.data === 'string') {
-            try { cData = JSON.parse(row.data); } catch (e) { cData = {}; }
-          } else if (row.data && typeof row.data === 'object') {
-            cData = { ...row.data };
-          }
+          const cData = unwrapNestedData(row);
 
           const campName = row.name || cData.name || "Campanha";
           const rowMasterEmail = (row.master_email || cData.masterEmail || cData.master_email || '').trim().toLowerCase();
@@ -1556,7 +1464,6 @@ export const forceSyncAndRestoreByEmail = async (
               if (!playerEmails.includes(activeEmail)) playerEmails.push(activeEmail);
 
               const sanitizedCamp = {
-                ...row,
                 ...cData,
                 id: campId,
                 name: campName,
@@ -1637,20 +1544,24 @@ export const forceSyncAndRestoreByEmail = async (
   // 4. PERSISTIR TUDO NOS ARMAZENAMENTOS LOCAIS PRESERVANDO DADOS DE OUTRAS CONTAS
   if (restoredCharacters.length > 0) {
     const currentLocalChars = getLocalTable('characters');
+    const restoredCharIds = new Set(restoredCharacters.map((rc: any) => rc?.id).filter(Boolean));
     const mergedChars = currentLocalChars.filter(c => {
+      if (c?.id && restoredCharIds.has(c.id)) return false;
       const cEmail = (c.user_email || c.data?.userEmail || '').trim().toLowerCase();
       const cUid = c.user_id || c.data?.userId;
-      // Preservar fichas de outros usuários na tabela local
-      return (cEmail && activeEmail && cEmail !== activeEmail) && (cUid && activeUserId && cUid !== activeUserId);
+      // Preservar fichas de outros usuários (prioriza email; usa user_id apenas se não houver email)
+      if (cEmail && activeEmail) return cEmail !== activeEmail;
+      return Boolean(cUid && activeUserId && cUid !== activeUserId);
     });
 
     for (const rc of restoredCharacters) {
+      const cleanRc = unwrapNestedData(rc);
       mergedChars.push({
-        id: rc.id,
-        user_id: rc.userId || activeUserId,
-        user_email: rc.userEmail || activeEmail,
-        campaign_id: rc.campaignId || null,
-        data: rc,
+        id: cleanRc.id,
+        user_id: cleanRc.userId || activeUserId,
+        user_email: cleanRc.userEmail || activeEmail,
+        campaign_id: cleanRc.campaignId || null,
+        data: cleanRc,
         updated_at: new Date().toISOString()
       });
     }
@@ -1683,11 +1594,14 @@ export const forceSyncAndRestoreByEmail = async (
 
   if (restoredCampaigns.length > 0) {
     const currentLocalCamps = getLocalTable('campaigns');
+    const restoredCampIds = new Set(restoredCampaigns.map((rc: any) => rc?.id).filter(Boolean));
     const mergedCamps = currentLocalCamps.filter(c => {
+      if (c?.id && restoredCampIds.has(c.id)) return false;
       const cEmail = (c.master_email || c.data?.masterEmail || '').trim().toLowerCase();
       const cUid = c.master_id || c.data?.masterId;
-      // Preservar campanhas de outros mestres
-      return (cEmail && activeEmail && cEmail !== activeEmail) && (cUid && activeUserId && cUid !== activeUserId);
+      // Preservar campanhas de outros mestres (prioriza email; usa master_id apenas se não houver email)
+      if (cEmail && activeEmail) return cEmail !== activeEmail;
+      return Boolean(cUid && activeUserId && cUid !== activeUserId);
     });
 
     for (const rCamp of restoredCampaigns) {
@@ -1828,30 +1742,6 @@ export const syncLocalToCloud = async () => {
             data: charData,
             updated_at: new Date().toISOString()
           }) as any;
-
-          if (error && (status === 401 || status === 403 || error.code === '42501' || String(error.message).includes('permission')) && isLocalUrl(currentConfig.url)) {
-            try {
-              const { createClient } = await import('@supabase/supabase-js');
-              const adminClient = createClient(currentConfig.url, STANDARD_LOCAL_SERVICE_ROLE_KEY, {
-                auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false, storageKey: 'supabase_admin_temp_upsert' }
-              });
-              const { error: adminErr } = await adminClient.from('characters').upsert({
-                id: item.id,
-                user_id: item.user_id,
-                user_email: item.user_email,
-                campaign_id: item.campaign_id || charData.campaignId || null,
-                data: charData,
-                updated_at: new Date().toISOString()
-              });
-              if (!adminErr) {
-                error = null;
-                item.is_remote_synced = true;
-                if (item.data) {
-                  item.data.isRemoteSynced = true;
-                }
-              }
-            } catch (e) {}
-          }
           if (error) {
             anyUploadError = true;
             item.is_remote_synced = false;
@@ -2139,6 +2029,7 @@ export const supabase = {
       }
     }
     
+    const localUnsubs: Array<() => void> = [];
     const chan = {
       on: (event: string, config: any, callback: () => void) => {
         // Setup local custom event listener
@@ -2148,10 +2039,9 @@ export const supabase = {
         };
         if (typeof window !== 'undefined') {
           window.addEventListener(`supabase_local_change_${table}`, listener);
-          const unsubKey = `chan_unsub_${channelId}_${table}`;
-          (window as any)[unsubKey] = () => {
+          localUnsubs.push(() => {
             window.removeEventListener(`supabase_local_change_${table}`, listener);
-          };
+          });
         }
         if (realChan) {
           try {
@@ -2188,13 +2078,10 @@ export const supabase = {
               }
             }
             if (typeof window !== 'undefined') {
-              Object.keys(window as any).forEach(key => {
-                if (key.startsWith(`chan_unsub_${channelId}`)) {
-                  const unsub = (window as any)[key];
-                  if (typeof unsub === 'function') unsub();
-                  delete (window as any)[key];
-                }
-              });
+              while (localUnsubs.length > 0) {
+                const unsub = localUnsubs.pop();
+                if (typeof unsub === 'function') unsub();
+              }
             }
           }
         };
@@ -2223,18 +2110,18 @@ export const auth = {
     }
 
     // Salva cópia de segurança das fichas do usuário na chave da própria conta antes de deslogar
-    if (currentAuthUser?.email) {
+    const signingOutEmail = currentAuthUser?.email ? currentAuthUser.email.trim().toLowerCase() : '';
+    if (signingOutEmail) {
       try {
-        const cleanEmail = currentAuthUser.email.trim().toLowerCase();
         const mainCharsRaw = localStorage.getItem('rpg_system_x_chars');
         if (mainCharsRaw) {
           const parsed = JSON.parse(mainCharsRaw);
           if (parsed && Array.isArray(parsed.characters)) {
             const userOnly = parsed.characters.filter((c: any) => {
               const cEmail = (c.userEmail || c.user_email || '').trim().toLowerCase();
-              return cEmail === cleanEmail;
+              return cEmail === signingOutEmail;
             });
-            localStorage.setItem('rpg_chars_account_' + cleanEmail, JSON.stringify(userOnly));
+            localStorage.setItem('rpg_chars_account_' + signingOutEmail, JSON.stringify(userOnly));
           }
         }
       } catch (e) {}
@@ -2242,6 +2129,11 @@ export const auth = {
 
     currentAuthUser = null;
     localStorage.removeItem('supabase_auth_user');
+    localStorage.removeItem('supabase_table_characters');
+    localStorage.removeItem('rpg_chars_history_backup');
+    if (signingOutEmail) {
+      localStorage.removeItem('user_local_pwd_' + signingOutEmail);
+    }
 
     // Limpa da chave ativa 'rpg_system_x_chars' as fichas da conta registrada para que
     // um jogador que entre sem login NÃO veja as fichas da conta anterior!
@@ -2401,7 +2293,12 @@ export const signInWithEmail = async (email: string, password: string) => {
   }
 };
 
-export const loginWithEmailOnly = async (email: string, displayName?: string, password?: string) => {
+export const loginWithEmailOnly = async (
+  email: string,
+  displayName?: string,
+  password?: string,
+  mode: 'login' | 'register' = 'login'
+) => {
   const cleanEmail = email.trim().toLowerCase();
   if (!cleanEmail || !cleanEmail.includes('@')) {
     throw new Error("Por favor, informe um e-mail válido.");
@@ -2411,11 +2308,12 @@ export const loginWithEmailOnly = async (email: string, displayName?: string, pa
   if (!typedPassword) {
     throw new Error("Por favor, informe sua senha de acesso.");
   }
+  if (mode === 'register' && typedPassword.length < 6) {
+    throw new Error("A senha deve ter pelo menos 6 caracteres.");
+  }
 
   // Check known Google UID or previously saved UID
   let knownGoogleUid = typeof localStorage !== 'undefined' ? localStorage.getItem('account_google_uid_' + cleanEmail) : null;
-  const localPwdHash = typeof localStorage !== 'undefined' ? localStorage.getItem('user_local_pwd_' + cleanEmail) : null;
-  const savedPassword = localPwdHash ? atob(localPwdHash) : null;
 
   // Self-heal: If knownGoogleUid is NOT a valid 36-character UUID, disregard and remove it so we can regenerate a valid 36-character deterministic UUID!
   const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -2427,6 +2325,11 @@ export const loginWithEmailOnly = async (email: string, displayName?: string, pa
     } catch (e) {}
   }
 
+  // Clean up any legacy reversible password entry
+  try {
+    localStorage.removeItem('user_local_pwd_' + cleanEmail);
+  } catch (e) {}
+
   // Generate deterministic UID based on email for consistent character & data syncing across devices/reloads (ensuring valid UUID for database compatibility)
   const sanitizedUid = knownGoogleUid || getDeterministicUuid(cleanEmail);
   
@@ -2437,9 +2340,11 @@ export const loginWithEmailOnly = async (email: string, displayName?: string, pa
     displayName: displayName || cleanEmail.split('@')[0],
   };
 
-  // 1. Tentar login direto no servidor backend (sincroniza contas e UIDs entre múltiplos dispositivos)
+  // 1. Autenticar ou cadastrar direto no servidor backend (fonte de verdade entre dispositivos)
+  const endpoint = mode === 'register' ? "/api/auth/register" : "/api/auth/login";
+  let serverAuthenticated = false;
   try {
-    const authRes = await fetch("/api/auth/login", {
+    const authRes = await fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -2448,37 +2353,40 @@ export const loginWithEmailOnly = async (email: string, displayName?: string, pa
         displayName: displayName || cleanEmail.split('@')[0]
       })
     });
-    const authJson = await authRes.json();
+    const authJson = await authRes.json().catch(() => ({}));
     if (authRes.ok && authJson?.success && authJson?.user) {
       console.log("⚡ [Auth Server] Conta autenticada com sucesso pelo backend:", authJson.user.id);
+      serverAuthenticated = true;
       userObj.uid = authJson.user.id;
       userObj.realUid = authJson.user.id;
       userObj.email = authJson.user.email || cleanEmail;
       userObj.displayName = authJson.user.displayName || userObj.displayName;
       try {
         localStorage.setItem('account_google_uid_' + cleanEmail, authJson.user.id);
-        localStorage.setItem('user_local_pwd_' + cleanEmail, btoa(typedPassword));
       } catch (e) {}
-    } else if (authRes.status === 401) {
-      throw new Error(authJson.error || "Senha incorreta para esta conta.");
+    } else if (authRes.status === 401 || authRes.status === 400) {
+      throw new Error(authJson?.error || (mode === 'register' ? "Não foi possível criar esta conta." : "Senha incorreta ou conta não encontrada."));
     }
   } catch (srvAuthErr: any) {
-    if (srvAuthErr.message?.includes("Senha incorreta")) {
+    if (
+      srvAuthErr.message?.includes("Senha incorreta") ||
+      srvAuthErr.message?.includes("Conta não encontrada") ||
+      srvAuthErr.message?.includes("já possui uma conta") ||
+      srvAuthErr.message?.includes("pelo menos 6") ||
+      srvAuthErr.message?.includes("E-mail inválido")
+    ) {
       throw srvAuthErr;
     }
-    console.warn("⚠️ [Auth Server] Aviso na autenticação via backend (tentando fallback local):", srvAuthErr.message || srvAuthErr);
+    console.warn("⚠️ [Auth Server] Aviso na autenticação via backend:", srvAuthErr.message || srvAuthErr);
   }
 
-  // Try real Supabase Local Auth first so the user appears in the local Supabase dashboard
+  // Try real Supabase Local Auth when configured
   if (realSupabaseClient) {
-    console.log("⚡ [Supabase Local] Autenticando/registrando usuário:", cleanEmail);
-    const pwd = typedPassword;
-
+    console.log("⚡ [Supabase Local] Autenticando usuário:", cleanEmail);
     try {
-      // 1. Try to sign in first
       const { data: signInData, error: signInErr } = await realSupabaseClient.auth.signInWithPassword({
         email: cleanEmail,
-        password: pwd,
+        password: typedPassword,
       });
 
       if (!signInErr && signInData?.user) {
@@ -2490,97 +2398,51 @@ export const loginWithEmailOnly = async (email: string, displayName?: string, pa
         }
         try {
           localStorage.setItem('account_google_uid_' + cleanEmail, signInData.user.id);
-          localStorage.setItem('user_local_pwd_' + cleanEmail, btoa(typedPassword));
         } catch (e) {}
-      } else {
-        // Check if password matches local credential configured during prior session
-        const matchesLocalPwd = localPwdHash && atob(localPwdHash) === typedPassword;
-
-        if (matchesLocalPwd) {
-          console.log("⚡ [Supabase Local] Senha local verificada com sucesso!");
-          if (knownGoogleUid) {
-            userObj.uid = knownGoogleUid;
-            userObj.realUid = knownGoogleUid;
-          }
-        } else if (localPwdHash && atob(localPwdHash) !== typedPassword) {
-          throw new Error("Senha incorreta para esta conta.");
-        } else {
-          // 2. If user doesn't exist, create it via signUp
-          console.log("⚡ [Supabase Local] Criando novo usuário no console do Supabase local:", cleanEmail);
-          const { data: signUpData, error: signUpErr } = await realSupabaseClient.auth.signUp({
-            email: cleanEmail,
-            password: pwd,
-            options: {
-              data: {
-                display_name: displayName || cleanEmail.split('@')[0],
-              }
-            }
-          });
-
-          if (!signUpErr && signUpData?.user) {
-            console.log("⚡ [Supabase Local] Usuário criado com sucesso no Supabase local:", signUpData.user.id);
-            userObj.uid = signUpData.user.id;
-            userObj.realUid = signUpData.user.id;
-            try {
-              localStorage.setItem('account_google_uid_' + cleanEmail, signUpData.user.id);
-              localStorage.setItem('user_local_pwd_' + cleanEmail, btoa(typedPassword));
-            } catch (e) {}
-          } else if (signUpErr) {
-            console.warn("⚠️ [Supabase Local] Aviso ao criar usuário via auth.signUp:", signUpErr.message);
-            if (signInErr) {
-              const signMsg = signInErr.message?.toLowerCase() || '';
-              if (signMsg.includes('invalid login credentials') || signMsg.includes('invalid credentials')) {
-                throw new Error("Senha incorreta para esta conta.");
-              }
-            }
-            if (knownGoogleUid) {
-              userObj.uid = knownGoogleUid;
-              userObj.realUid = knownGoogleUid;
+      } else if (mode === 'register') {
+        const { data: signUpData, error: signUpErr } = await realSupabaseClient.auth.signUp({
+          email: cleanEmail,
+          password: typedPassword,
+          options: {
+            data: {
+              display_name: displayName || cleanEmail.split('@')[0],
             }
           }
+        });
+        if (!signUpErr && signUpData?.user) {
+          userObj.uid = signUpData.user.id;
+          userObj.realUid = signUpData.user.id;
+          try {
+            localStorage.setItem('account_google_uid_' + cleanEmail, signUpData.user.id);
+          } catch (e) {}
+        } else if (!serverAuthenticated && signUpErr) {
+          throw new Error(signUpErr.message || "Não foi possível criar a conta.");
+        }
+      } else if (!serverAuthenticated) {
+        const signMsg = signInErr?.message?.toLowerCase() || '';
+        if (signMsg.includes('invalid login credentials') || signMsg.includes('invalid credentials')) {
+          throw new Error("Senha incorreta ou conta não encontrada.");
+        }
+        if (signMsg.includes('email not confirmed') || signMsg.includes('confirmar')) {
+          throw new Error("E-mail não confirmado. No painel do Supabase, vá em 'Authentication' -> 'Users' e confirme seu usuário.");
         }
       }
     } catch (authErr: any) {
-      if (authErr.message?.includes('Senha incorreta')) {
+      if (authErr.message?.includes('Senha incorreta') || authErr.message?.includes('Conta não encontrada') || authErr.message?.includes('E-mail não confirmado')) {
         throw authErr;
       }
-      let errMsg = authErr.message || String(authErr);
-      if (errMsg.toLowerCase().includes("invalid login credentials") || errMsg.toLowerCase().includes("invalid credentials")) {
-        throw new Error("Senha incorreta para esta conta.");
-      }
-      if (errMsg.toLowerCase().includes("email not confirmed") || errMsg.toLowerCase().includes("confirmar")) {
-        throw new Error("E-mail não confirmado. No painel do Supabase, vá em 'Authentication' -> 'Users' e confirme seu usuário.");
-      }
-      const isNetErr = errMsg.includes('fetch') || 
-                       errMsg.includes('network') || 
-                       errMsg.includes('Failed to fetch') ||
-                       errMsg.includes('ENOTFOUND') ||
-                       errMsg.includes('timeout') ||
-                       errMsg.includes('PGRST_CONNECTION_REFUSED') ||
-                       errMsg.includes('502') ||
-                       errMsg.includes('504') ||
-                       authErr.name === 'TypeError';
-      if (isNetErr) {
-        console.warn(`⚡ [Supabase Local] Supabase em "${currentConfig.url}" inacessível. Prosseguindo com login local offline/cache.`);
-        setSupabaseConnectionState(false);
-        if (localPwdHash && atob(localPwdHash) !== typedPassword) {
-          throw new Error("Senha incorreta para esta conta.");
+      if (!serverAuthenticated) {
+        const errMsg = authErr.message || String(authErr);
+        const isNetErr = errMsg.includes('fetch') || errMsg.includes('network') || errMsg.includes('timeout') || authErr.name === 'TypeError';
+        if (isNetErr) {
+          setSupabaseConnectionState(false);
+          throw new Error("Servidor de autenticação inacessível no momento.");
         }
-        try {
-          localStorage.setItem('user_local_pwd_' + cleanEmail, btoa(typedPassword));
-        } catch (e) {}
-      } else {
         throw authErr;
       }
     }
-  } else {
-    // Offline mode: check local password
-    if (localPwdHash && atob(localPwdHash) !== typedPassword) {
-      throw new Error("Senha incorreta para esta conta.");
-    }
-    try {
-      localStorage.setItem('user_local_pwd_' + cleanEmail, btoa(typedPassword));
-    } catch (e) {}
+  } else if (!serverAuthenticated) {
+    throw new Error("Servidor de autenticação inacessível no momento.");
   }
 
   currentAuthUser = userObj;
@@ -2595,7 +2457,7 @@ export const loginWithEmailOnly = async (email: string, displayName?: string, pa
   return userObj;
 };
 
-export const updateUserPassword = async (newPassword: string, email?: string) => {
+export const updateUserPassword = async (newPassword: string, email?: string, currentPassword?: string) => {
   if (!newPassword || newPassword.length < 6) {
     throw new Error("A senha deve ter pelo menos 6 caracteres.");
   }
@@ -2604,18 +2466,21 @@ export const updateUserPassword = async (newPassword: string, email?: string) =>
   let updatedViaServer = false;
   // 1. Atualizar e sincronizar senha no servidor Express backend (compartilhado entre todos os dispositivos)
   if (cleanEmail) {
-    try {
-      const srvRes = await fetch("/api/auth/set-password", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: cleanEmail, password: newPassword })
-      });
-      if (srvRes.ok) {
-        console.log("✅ [Auth Server] Senha atualizada no servidor para todos os dispositivos!");
-        updatedViaServer = true;
-      }
-    } catch (e) {
-      console.warn("⚠️ [Auth Server] Aviso ao salvar senha no backend:", e);
+    const srvRes = await fetch("/api/auth/set-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: cleanEmail,
+        password: newPassword,
+        currentPassword: currentPassword || undefined
+      })
+    });
+    if (srvRes.ok) {
+      console.log("✅ [Auth Server] Senha atualizada no servidor para todos os dispositivos!");
+      updatedViaServer = true;
+    } else if (srvRes.status === 401 || srvRes.status === 400) {
+      const errJson = await srvRes.json().catch(() => ({}));
+      throw new Error(errJson?.error || "Senha atual incorreta.");
     }
   }
 
@@ -2692,10 +2557,10 @@ export const updateUserPassword = async (newPassword: string, email?: string) =>
     }
   }
 
-  // Registrar senha no usuário local e storage para permitir login offline / com Google id
+  // Remove qualquer senha legada em Base64 do navegador
   if (cleanEmail) {
     try {
-      localStorage.setItem('user_local_pwd_' + cleanEmail, btoa(newPassword));
+      localStorage.removeItem('user_local_pwd_' + cleanEmail);
       if (currentAuthUser?.uid) {
         localStorage.setItem('account_google_uid_' + cleanEmail, currentAuthUser.uid);
       }

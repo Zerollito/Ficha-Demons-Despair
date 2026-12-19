@@ -233,6 +233,7 @@ interface RealtimeCampaignState {
   refCount: number;
   pollTimer: any;
   reconnectTimer: any;
+  wsConnectTimeout: any;
 }
 
 const activeRealtimeStreams = new Map<string, RealtimeCampaignState>();
@@ -267,7 +268,7 @@ function connectVttStream(campaignId: string) {
 
   let entry = activeRealtimeStreams.get(campaignId);
   if (!entry) {
-    entry = { ws: null, eventSource: null, refCount: 0, pollTimer: null, reconnectTimer: null };
+    entry = { ws: null, eventSource: null, refCount: 0, pollTimer: null, reconnectTimer: null, wsConnectTimeout: null };
     activeRealtimeStreams.set(campaignId, entry);
   }
   entry.refCount++;
@@ -329,7 +330,10 @@ function connectVttStream(campaignId: string) {
 
       ws.onopen = () => {
         console.log(`⚡ [VTT WS] Conectado com sucesso à mesa (${campaignId})`);
-        if (wsConnectTimeout) clearTimeout(wsConnectTimeout);
+        if (entry?.wsConnectTimeout) {
+          clearTimeout(entry.wsConnectTimeout);
+          entry.wsConnectTimeout = null;
+        }
         // If SSE was running as fallback, close it to avoid duplicate network traffic
         if (entry?.eventSource) {
           entry.eventSource.close();
@@ -403,9 +407,16 @@ function connectVttStream(campaignId: string) {
   startWebSocket();
 
   // If WebSocket takes more than 1500ms (e.g. mobile cellular firewall or proxy delay), start SSE immediately as hot fallback
-  const wsConnectTimeout = setTimeout(() => {
-    if (entry && (!entry.ws || entry.ws.readyState !== WebSocket.OPEN)) {
-      startSSE();
+  if (entry.wsConnectTimeout) {
+    clearTimeout(entry.wsConnectTimeout);
+  }
+  entry.wsConnectTimeout = setTimeout(() => {
+    const activeEntry = activeRealtimeStreams.get(campaignId);
+    if (activeEntry) {
+      activeEntry.wsConnectTimeout = null;
+      if (!activeEntry.ws || activeEntry.ws.readyState !== WebSocket.OPEN) {
+        startSSE();
+      }
     }
   }, 1500);
 
@@ -462,6 +473,10 @@ function disconnectVttStream(campaignId: string) {
     if (entry.reconnectTimer) {
       clearTimeout(entry.reconnectTimer);
       entry.reconnectTimer = null;
+    }
+    if (entry.wsConnectTimeout) {
+      clearTimeout(entry.wsConnectTimeout);
+      entry.wsConnectTimeout = null;
     }
     activeRealtimeStreams.delete(campaignId);
   }

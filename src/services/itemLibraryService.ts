@@ -1,8 +1,23 @@
 import { Item } from '../data/items';
 import { auth } from '../lib/supabase';
 
-const STORAGE_KEY = 'demons_despair_custom_items';
-const DELETED_KEY = 'demons_despair_deleted_items';
+const LEGACY_STORAGE_KEY = 'demons_despair_custom_items';
+const LEGACY_DELETED_KEY = 'demons_despair_deleted_items';
+
+const getScope = (email?: string) => {
+  const clean = (email || auth.currentUser?.email || '').trim().toLowerCase();
+  return clean || 'guest';
+};
+
+const getStorageKey = (email?: string) => `${LEGACY_STORAGE_KEY}_${getScope(email)}`;
+const getDeletedKey = (email?: string) => `${LEGACY_DELETED_KEY}_${getScope(email)}`;
+
+const discardLegacyGlobalCache = () => {
+  try {
+    localStorage.removeItem(LEGACY_STORAGE_KEY);
+    localStorage.removeItem(LEGACY_DELETED_KEY);
+  } catch {}
+};
 
 const getTs = (it: any): number => {
   const raw = it?.updatedAt || it?.updated_at || it?.createdAt;
@@ -11,37 +26,39 @@ const getTs = (it: any): number => {
   return Number.isFinite(ms) ? ms : 0;
 };
 
-export const getLocalCustomItems = (): Item[] => {
+export const getLocalCustomItems = (email?: string): Item[] => {
   try {
-    const saved = localStorage.getItem(STORAGE_KEY);
+    discardLegacyGlobalCache();
+    const saved = localStorage.getItem(getStorageKey(email));
     return saved ? JSON.parse(saved) : [];
   } catch {
     return [];
   }
 };
 
-export const setLocalCustomItems = (items: Item[]) => {
+export const setLocalCustomItems = (items: Item[], email?: string) => {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
+    discardLegacyGlobalCache();
+    localStorage.setItem(getStorageKey(email), JSON.stringify(items));
   } catch (e) {
     console.error("Erro ao salvar itens personalizados no cache:", e);
   }
 };
 
-const getLocalDeletedItemIds = (): Set<string> => {
+const getLocalDeletedItemIds = (email?: string): Set<string> => {
   try {
-    const raw = localStorage.getItem(DELETED_KEY);
+    const raw = localStorage.getItem(getDeletedKey(email));
     return raw ? new Set(JSON.parse(raw)) : new Set();
   } catch {
     return new Set();
   }
 };
 
-const addDeletedItemIds = (ids: string[]) => {
+const addDeletedItemIds = (ids: string[], email?: string) => {
   try {
-    const set = getLocalDeletedItemIds();
+    const set = getLocalDeletedItemIds(email);
     ids.forEach(id => id && set.add(id));
-    localStorage.setItem(DELETED_KEY, JSON.stringify(Array.from(set)));
+    localStorage.setItem(getDeletedKey(email), JSON.stringify(Array.from(set)));
   } catch {}
 };
 
@@ -53,14 +70,14 @@ export const saveItemToLibrary = async (item: Item, email?: string) => {
       updatedAt: (item as any).updatedAt || new Date().toISOString()
     };
 
-    const items = getLocalCustomItems();
+    const items = getLocalCustomItems(cleanEmail);
     const idx = items.findIndex(i => i.id === itemWithTs.id || (i.nome === itemWithTs.nome && i.descricao === itemWithTs.descricao));
     if (idx >= 0) {
       items[idx] = itemWithTs;
     } else {
       items.unshift(itemWithTs);
     }
-    setLocalCustomItems(items);
+    setLocalCustomItems(items, cleanEmail);
 
     if (cleanEmail) {
       await fetch('/api/library/items', {
@@ -79,18 +96,18 @@ export const saveItemToLibrary = async (item: Item, email?: string) => {
 
 export const deleteItemFromLibrary = async (itemId: string, email?: string) => {
   try {
-    addDeletedItemIds([itemId]);
-    const items = getLocalCustomItems().filter(i => i.id !== itemId);
-    setLocalCustomItems(items);
-
     const cleanEmail = (email || auth.currentUser?.email || '').trim().toLowerCase();
+    addDeletedItemIds([itemId], cleanEmail);
+    const items = getLocalCustomItems(cleanEmail).filter(i => i.id !== itemId);
+    setLocalCustomItems(items, cleanEmail);
+
     if (cleanEmail) {
       const res = await fetch(`/api/library/items/${encodeURIComponent(itemId)}?email=${encodeURIComponent(cleanEmail)}`, {
         method: 'DELETE'
       });
       if (res.ok) {
         const json = await res.json().catch(() => null);
-        if (Array.isArray(json?.deletedIds)) addDeletedItemIds(json.deletedIds);
+        if (Array.isArray(json?.deletedIds)) addDeletedItemIds(json.deletedIds, cleanEmail);
       }
     }
   } catch (err) {
@@ -100,7 +117,7 @@ export const deleteItemFromLibrary = async (itemId: string, email?: string) => {
 
 export const syncCustomItemsLibrary = async (email: string, localItems?: Item[]): Promise<{ items: Item[]; deletedIds: string[] }> => {
   const cleanEmail = (email || auth.currentUser?.email || '').trim().toLowerCase();
-  const currentLocal = localItems ?? getLocalCustomItems();
+  const currentLocal = localItems ?? getLocalCustomItems(cleanEmail);
   if (!cleanEmail) {
     return { items: currentLocal, deletedIds: [] };
   }
@@ -114,13 +131,13 @@ export const syncCustomItemsLibrary = async (email: string, localItems?: Item[])
     if (res.ok) {
       const json = await res.json();
       const deletedIds: string[] = Array.isArray(json?.deletedIds) ? json.deletedIds : [];
-      if (deletedIds.length > 0) addDeletedItemIds(deletedIds);
-      const deletedSet = getLocalDeletedItemIds();
+      if (deletedIds.length > 0) addDeletedItemIds(deletedIds, cleanEmail);
+      const deletedSet = getLocalDeletedItemIds(cleanEmail);
       const serverItems: Item[] = Array.isArray(json?.items)
         ? json.items.filter((it: any) => it && it.id && !deletedSet.has(it.id))
         : [];
       serverItems.sort((a, b) => getTs(b) - getTs(a));
-      setLocalCustomItems(serverItems);
+      setLocalCustomItems(serverItems, cleanEmail);
       return { items: serverItems, deletedIds };
     }
   } catch {}
@@ -135,13 +152,13 @@ export const fetchCustomItemsLibrary = async (email: string): Promise<Item[] | n
     if (!res.ok) return null;
     const json = await res.json();
     const deletedIds: string[] = Array.isArray(json?.deletedIds) ? json.deletedIds : [];
-    if (deletedIds.length > 0) addDeletedItemIds(deletedIds);
-    const deletedSet = getLocalDeletedItemIds();
+    if (deletedIds.length > 0) addDeletedItemIds(deletedIds, cleanEmail);
+    const deletedSet = getLocalDeletedItemIds(cleanEmail);
     const items: Item[] = Array.isArray(json?.items)
       ? json.items.filter((it: any) => it && it.id && !deletedSet.has(it.id))
       : [];
     items.sort((a, b) => getTs(b) - getTs(a));
-    setLocalCustomItems(items);
+    setLocalCustomItems(items, cleanEmail);
     return items;
   } catch {
     return null;

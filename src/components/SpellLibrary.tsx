@@ -7,6 +7,8 @@ import { Character, Spell } from '../types';
 import { SpellData, SPELLS_LIBRARY } from '../data/spells';
 import { cn } from '../lib/utils';
 import {
+  getLocalCustomSpells,
+  setLocalCustomSpells,
   saveSpellToLibrary,
   deleteSpellFromLibrary,
   syncCustomSpellsLibrary,
@@ -30,15 +32,10 @@ export const SpellLibrary: React.FC<SpellLibraryProps> = ({
   user,
   onAddToken
 }) => {
+  const userEmail = (user?.email || '').trim().toLowerCase();
   const [searchTerm, setSearchTerm] = useState('');
-  const [customSpells, setCustomSpells] = useState<SpellData[]>(() => {
-    try {
-      const saved = localStorage.getItem('demons_despair_custom_spells');
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [customSpells, setCustomSpells] = useState<SpellData[]>(() => getLocalCustomSpells(userEmail));
+  const activeScopeRef = useRef<string>(userEmail);
 
   // Modal Send to Character
   const [spellToSend, setSpellToSend] = useState<SpellData | null>(null);
@@ -64,19 +61,20 @@ export const SpellLibrary: React.FC<SpellLibraryProps> = ({
   const deletedLocalIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    try {
-      localStorage.setItem('demons_despair_custom_spells', JSON.stringify(customSpells));
-    } catch (e) {
-      console.error("Erro ao salvar magias personalizadas", e);
+    if (activeScopeRef.current !== userEmail) {
+      activeScopeRef.current = userEmail;
+      setCustomSpells(getLocalCustomSpells(userEmail));
+      return;
     }
-  }, [customSpells]);
+    setLocalCustomSpells(customSpells, userEmail);
+  }, [customSpells, userEmail]);
 
   useEffect(() => {
-    const email = (user?.email || '').trim().toLowerCase();
-    if (!email) return;
+    if (!userEmail) return;
 
     let active = true;
-    syncCustomSpellsLibrary(email, customSpells).then(({ spells, deletedIds }) => {
+    const initialSpells = getLocalCustomSpells(userEmail);
+    syncCustomSpellsLibrary(userEmail, initialSpells).then(({ spells, deletedIds }) => {
       if (!active) return;
       deletedIds.forEach(id => deletedLocalIdsRef.current.add(id));
       setCustomSpells(spells);
@@ -84,7 +82,7 @@ export const SpellLibrary: React.FC<SpellLibraryProps> = ({
 
     const interval = setInterval(() => {
       if (!active) return;
-      fetchCustomSpellsLibrary(email).then(serverSpells => {
+      fetchCustomSpellsLibrary(userEmail).then(serverSpells => {
         if (!active || !serverSpells) return;
         setCustomSpells(prev => {
           const filtered = serverSpells.filter(sp => !deletedLocalIdsRef.current.has(sp.id));
@@ -97,7 +95,7 @@ export const SpellLibrary: React.FC<SpellLibraryProps> = ({
       active = false;
       clearInterval(interval);
     };
-  }, [user?.email]);
+  }, [userEmail]);
 
   useEffect(() => {
     if (activeCharId) {

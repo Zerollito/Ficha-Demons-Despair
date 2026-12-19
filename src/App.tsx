@@ -153,7 +153,7 @@ import { SpellLibrary } from "./components/SpellLibrary";
 import { PrintSheetModal } from "./components/PrintSheetModal";
 import { SupabaseConfigModal } from "./components/SupabaseConfigModal";
 import { EthnicitySelector } from "./components/EthnicitySelector";
-import { applyEthnicityToCharacter, getEthnicityById } from "./rules/ethnicityRules";
+import { applyEthnicityToCharacter, getEthnicityById, getEthnicityStrengthDamageBonus } from "./rules/ethnicityRules";
 import { Section } from "./components/ui/Section";
 import { SubSection } from "./components/ui/SubSection";
 import { Input, TextArea } from "./components/ui/Input";
@@ -844,6 +844,9 @@ function App() {
     });
   }, []);
 
+  const stateCharactersRef = useRef<Character[]>(state.characters || []);
+  stateCharactersRef.current = state.characters || [];
+
   const [activeCampaignId, setActiveCampaignId] = useState<string | null>(() => (state as any).activeCampaignId || null);
 
   const [isLoadingSync, setIsLoadingSync] = useState(true);
@@ -860,6 +863,7 @@ function App() {
   const [authMode, setAuthMode] = useState<'login' | 'set_password' | 'reset'>('login');
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
+  const [authCurrentPassword, setAuthCurrentPassword] = useState("");
   const [authDisplayName, setAuthDisplayName] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [authSubmitting, setAuthSubmitting] = useState(false);
@@ -907,13 +911,14 @@ function App() {
       setAuthSubmitting(true);
       try {
         if (!user) {
-          await loginWithEmailOnly(targetEmail, authDisplayName, authPassword);
+          await loginWithEmailOnly(targetEmail, authDisplayName, authPassword, 'register');
         } else {
-          await updateUserPassword(authPassword, targetEmail);
+          await updateUserPassword(authPassword, targetEmail, authCurrentPassword);
         }
         showToast("Conta configurada / senha salva com sucesso!", "success");
         setIsAuthModalOpen(false);
         setAuthPassword("");
+        setAuthCurrentPassword("");
       } catch (err: any) {
         console.error("Set password error:", err);
         setModalAuthError(err.message || "Erro ao criar conta ou salvar nova senha.");
@@ -1565,7 +1570,7 @@ function App() {
         ...Array.from(deletedCharsRef.current),
         ...Array.from(getDeletedCharactersBlacklist())
       ]);
-      const localOwnChars = (state.characters || []).filter(c => {
+      const localOwnChars = (stateCharactersRef.current || []).filter(c => {
         if (!c || !c.id || initialBlacklist.has(c.id)) return false;
         if (c.nome === "Novo Personagem" && (!c.armas || c.armas.length === 0) && (!c.magias || c.magias.length === 0)) return false;
         const cEmail = (c.userEmail || (c as any).user_email || "").trim().toLowerCase();
@@ -2869,29 +2874,16 @@ function App() {
     const statValue = activeChar.stats[statKey] || 0;
     const scalingBonus =
       calculateWeaponDamageBonus(arma as any, statValue) || 0;
-    const totalDmgBonus = scalingBonus + (bonusManual || 0);
+    const ethStrengthBonus = (!isFirearm && statKey === "FOR")
+      ? getEthnicityStrengthDamageBonus(activeChar.etnia)
+      : 0;
+    const totalDmgBonus = scalingBonus + ethStrengthBonus + (bonusManual || 0);
 
-    // 4. Roll Damage using the robust utility
-    let bulletDano = "1d6";
-    if (isFirearm || isBow) {
-      const ammoId = isBow ? (arma.arrowId || arma.bulletId) : (arma.bulletId || arma.arrowId);
-      const loadedAmmo = (activeChar.compartimentos || [])
-        .flatMap((c: any) => (c.itens || []))
-        .find((i: any) => (ammoId && i.id === ammoId) || (arma.magazineAmmo?.[0] && (i.id === arma.magazineAmmo[0].id || i.nome === arma.magazineAmmo[0].nome)));
-
-      if (arma.magazineAmmo && arma.magazineAmmo.length > 0 && arma.magazineAmmo[0]?.dano && arma.magazineAmmo[0].dano !== '0' && arma.magazineAmmo[0].dano !== 'Sem Dano' && arma.magazineAmmo[0].dano !== 'Falta Bala' && arma.magazineAmmo[0].dano !== 'Falta Flecha') {
-        bulletDano = arma.magazineAmmo[0].dano;
-      } else if (loadedAmmo && loadedAmmo.dano && loadedAmmo.dano !== '0' && loadedAmmo.dano !== 'Sem Dano') {
-        bulletDano = loadedAmmo.dano;
-      } else if (arma.municaoDano && arma.municaoDano !== '0' && arma.municaoDano !== 'Sem Dano') {
-        bulletDano = arma.municaoDano;
-      } else if (arma.dano && arma.dano !== '0' && arma.dano !== 'Sem Dano' && arma.dano !== 'Falta Bala' && arma.dano !== 'Falta Flecha') {
-        bulletDano = arma.dano;
-      } else {
-        bulletDano = isBow ? "1d6" : "2d6";
-      }
-    }
-    const rollData = parseAndRollDice((isFirearm || isBow) ? bulletDano : (arma.dano || "1d6"));
+    // 4. Roll Damage using the robust utility (munição não possui dano; sempre usa o dano da arma)
+    let weaponDanoFormula = (arma.dano && arma.dano !== '0' && arma.dano !== 'Sem Dano' && arma.dano !== 'Falta Bala' && arma.dano !== 'Falta Flecha')
+      ? arma.dano
+      : (isBow ? "1d6" : isFirearm ? "2d6" : "1d6");
+    const rollData = parseAndRollDice(weaponDanoFormula);
     
     // Add the scaling/manual bonus to the total
     const finalDmgTotal = rollData.total + totalDmgBonus;
@@ -3086,9 +3078,14 @@ function App() {
     }
     if (!weapon) return;
     
-    const isBow = (weapon.categoria || "").toLowerCase() === "arco" || ((weapon as any).tipo || "").toLowerCase().includes("arco");
+    const isBow = isBowItem(weapon);
     const inventoryItems = char.compartimentos?.flatMap(comp => comp.itens || []) || [];
-    const getQty = (it: any) => typeof it?.quantidade === 'number' ? it.quantidade : (parseInt(it?.quantidade) || (it ? 1 : 0));
+    const getQty = (it: any) => {
+      if (!it) return 0;
+      if (typeof it.quantidade === 'number') return it.quantidade;
+      const parsed = parseInt(it.quantidade, 10);
+      return Number.isNaN(parsed) ? 1 : parsed;
+    };
     
     // Find matching ammo by ID or fallback to any compatible ammo with quantity > 0
     let ammo = inventoryItems.find(it => it.id === ammoId);
@@ -3119,13 +3116,15 @@ function App() {
     if (typeof weapon.municaoCarregada === 'number' && weapon.municaoCarregada < currentMagazine.length) {
       currentMagazine = currentMagazine.slice(0, weapon.municaoCarregada);
     }
+    const legacyLoaded = typeof weapon.municaoCarregada === 'number' && weapon.municaoCarregada > 0 ? weapon.municaoCarregada : 0;
+    const effectiveLoaded = Math.max(currentMagazine.length, legacyLoaded);
     const maxCapacity = getMaxCapacity(weapon);
-    if (currentMagazine.length >= maxCapacity) {
+    if (effectiveLoaded >= maxCapacity) {
       showToast(isBow ? "O arco/aljava já está com capacidade máxima!" : "O pente da arma já está cheio!", "info");
       return;
     }
     
-    const needed = all ? (maxCapacity - currentMagazine.length) : 1;
+    const needed = all ? (maxCapacity - effectiveLoaded) : 1;
     const amountToLoad = Math.min(availableQty, needed);
     if (amountToLoad <= 0) {
       showToast("Munição insuficiente para carregar!", "error");
@@ -3135,23 +3134,20 @@ function App() {
     const ammoToAdd = Array.from({ length: amountToLoad }, () => ({ 
       ...ammo as any, 
       id: generateId(), 
-      dano: ammo.dano || weapon.dano || (isBow ? '1d6' : '2d6'),
       quantidade: 1 
     }));
     const newMagazine = [...currentMagazine, ...ammoToAdd];
 
     const updatedWeaponProps = {
       ...weapon,
-      municaoCarregada: newMagazine.length,
+      municaoCarregada: effectiveLoaded + amountToLoad,
       magazineAmmo: newMagazine,
       bulletId: !isBow ? actualAmmoId : undefined,
       arrowId: isBow ? actualAmmoId : undefined,
       corte: Number(ammo.corte) || 0,
       perfuracao: Number(ammo.perfuracao) || 0,
       impacto: Number(ammo.impacto) || 0,
-      resistencia: Number(ammo.resistencia) || 0,
-      dano: ammo.dano || weapon.dano || (isBow ? "1d6" : "2d6"),
-      municaoDano: ammo.dano || weapon.municaoDano
+      resistencia: Number(ammo.resistencia) || 0
     };
 
     updateChar((c) => {
@@ -5247,7 +5243,7 @@ function App() {
 
               {/* Moon Phase */}
               {(() => {
-                const moon = getMoonPhase(tableConfig.date?.day || 1);
+                const moon = getMoonPhase(tableConfig.date?.day || 1, tableConfig.date?.month || 1, tableConfig.date?.year || 2024);
                 return (
                   <div className="flex items-center gap-2 cursor-help select-none" title={`${moon.name}: ${moon.description}`}>
                     <span className="text-lg leading-none">{moon.icon}</span>
@@ -9970,10 +9966,13 @@ itens: (c.itens || []).map(it => it.id === item.id ? { ...it, resistencia: val }
                         };
                         const statKey = statMap[arma.atributoBase || "Força"];
                         const statValue = activeChar.stats[statKey] || 0;
+                        const ethStrengthBonus = (!isFirearmItem(arma) && statKey === "FOR")
+                          ? getEthnicityStrengthDamageBonus(activeChar.etnia)
+                          : 0;
                         const scalingBonus = calculateWeaponDamageBonus(
                           arma as any,
                           statValue,
-                        );
+                        ) + ethStrengthBonus;
 
                         const acuraciaBonus = calculateProficiencyBonus(
                           activeChar.stats,
@@ -9997,17 +9996,7 @@ itens: (c.itens || []).map(it => it.id === item.id ? { ...it, resistencia: val }
                         const isFirearm = isFirearmItem(arma);
                         if (isFirearm || isBow) {
                           const ammoId = isBow ? (arma.arrowId || arma.bulletId) : (arma.bulletId || arma.arrowId);
-                          const loadedAmmo = (activeChar.compartimentos || [])
-                            .flatMap((c: any) => (c.itens || []))
-                            .find((i: any) => (ammoId && i.id === ammoId) || (arma.magazineAmmo?.[0] && (i.id === arma.magazineAmmo[0].id || i.nome === arma.magazineAmmo[0].nome)));
-
-                          if (arma.magazineAmmo && arma.magazineAmmo.length > 0 && arma.magazineAmmo[0]?.dano && arma.magazineAmmo[0].dano !== '0' && arma.magazineAmmo[0].dano !== 'Sem Dano' && arma.magazineAmmo[0].dano !== 'Falta Bala' && arma.magazineAmmo[0].dano !== 'Falta Flecha') {
-                            displayDano = arma.magazineAmmo[0].dano;
-                          } else if (loadedAmmo && loadedAmmo.dano && loadedAmmo.dano !== '0' && loadedAmmo.dano !== 'Sem Dano') {
-                            displayDano = loadedAmmo.dano;
-                          } else if (arma.municaoDano && arma.municaoDano !== '0' && arma.municaoDano !== 'Sem Dano') {
-                            displayDano = arma.municaoDano;
-                          } else if (arma.dano && arma.dano !== '0' && arma.dano !== 'Sem Dano' && arma.dano !== 'Falta Bala' && arma.dano !== 'Falta Flecha') {
+                          if (arma.dano && arma.dano !== '0' && arma.dano !== 'Sem Dano' && arma.dano !== 'Falta Bala' && arma.dano !== 'Falta Flecha') {
                             displayDano = arma.dano;
                           } else if (isFirearm && ((!arma.magazineAmmo || arma.magazineAmmo.length === 0) && (!arma.municaoCarregada || arma.municaoCarregada <= 0))) {
                             displayDano = "Falta Bala";
@@ -12422,16 +12411,19 @@ itens: (c.itens || []).map(it => it.id === item.id ? { ...it, resistencia: val }
         ) : activePage === "items" ? (
           <div className="max-w-6xl mx-auto">
             <ItemLibrary 
+              key={user?.email || 'guest'}
               characters={visibleCharacters}
               activeCharId={activeChar?.id || null}
               onAddItemToCharacter={handleAddItemToCharacterCompartment}
               showToast={showToast}
               user={user}
+              currentDate={tableConfig.date || null}
             />
           </div>
         ) : activePage === "spells" ? (
           <div className="max-w-6xl mx-auto">
             <SpellLibrary 
+              key={user?.email || 'guest'}
               characters={visibleCharacters}
               activeCharId={activeChar?.id || null}
               onAddSpellToCharacter={handleAddSpellToCharacter}
@@ -12913,38 +12905,60 @@ itens: (c.itens || []).map(it => it.id === item.id ? { ...it, resistencia: val }
             )}
 
             {authMode === 'set_password' && (
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block">
-                    Senha Desejada (Mínimo 6 dígitos) *
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => { setAuthMode('reset'); setModalAuthError(null); }}
-                    className="text-[10px] text-amber-500 hover:underline cursor-pointer font-semibold"
-                  >
-                    Esqueci minha senha
-                  </button>
-                </div>
-                <div className="relative">
-                  <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-zinc-500">
-                    <Lock size={16} />
+              <div className="space-y-3">
+                {user && (
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block">
+                      Senha Atual *
+                    </label>
+                    <div className="relative">
+                      <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-zinc-500">
+                        <Lock size={16} />
+                      </div>
+                      <input
+                        type={showPassword ? "text" : "password"}
+                        required
+                        placeholder="Digite sua senha atual"
+                        value={authCurrentPassword}
+                        onChange={(e) => setAuthCurrentPassword(e.target.value)}
+                        className="w-full bg-zinc-900 border border-zinc-800 rounded-xl pl-9 pr-10 py-2 text-sm text-zinc-200 placeholder-zinc-600 focus:outline-none focus:ring-1 focus:ring-amber-500"
+                      />
+                    </div>
                   </div>
-                  <input
-                    type={showPassword ? "text" : "password"}
-                    required
-                    placeholder="Mínimo 6 caracteres"
-                    value={authPassword}
-                    onChange={(e) => setAuthPassword(e.target.value)}
-                    className="w-full bg-zinc-900 border border-zinc-800 rounded-xl pl-9 pr-10 py-2 text-sm text-zinc-200 placeholder-zinc-600 focus:outline-none focus:ring-1 focus:ring-amber-500"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword(!showPassword)}
-                    className="absolute inset-y-0 right-0 pr-3 flex items-center text-zinc-500 hover:text-zinc-300 transition-colors cursor-pointer"
-                  >
-                    {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
-                  </button>
+                )}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider block">
+                      Senha Desejada (Mínimo 6 dígitos) *
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => { setAuthMode('reset'); setModalAuthError(null); }}
+                      className="text-[10px] text-amber-500 hover:underline cursor-pointer font-semibold"
+                    >
+                      Esqueci minha senha
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-zinc-500">
+                      <Lock size={16} />
+                    </div>
+                    <input
+                      type={showPassword ? "text" : "password"}
+                      required
+                      placeholder="Mínimo 6 caracteres"
+                      value={authPassword}
+                      onChange={(e) => setAuthPassword(e.target.value)}
+                      className="w-full bg-zinc-900 border border-zinc-800 rounded-xl pl-9 pr-10 py-2 text-sm text-zinc-200 placeholder-zinc-600 focus:outline-none focus:ring-1 focus:ring-amber-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword(!showPassword)}
+                      className="absolute inset-y-0 right-0 pr-3 flex items-center text-zinc-500 hover:text-zinc-300 transition-colors cursor-pointer"
+                    >
+                      {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                    </button>
+                  </div>
                 </div>
               </div>
             )}

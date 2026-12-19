@@ -9,80 +9,48 @@ import cors from "cors";
 import fs from "fs";
 import crypto from "crypto";
 import { WebSocketServer, WebSocket } from "ws";
-import { GoogleGenAI } from "@google/genai";
-import { MATERIALS } from "./src/data/materials";
 
 dotenv.config();
-
-// Dynamically query key on every call to support live-updates to environment secrets without server restart
-function getGeminiClient(): GoogleGenAI {
-  let apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  if (!apiKey || apiKey === "undefined" || apiKey.trim() === "") {
-    throw new Error("Chave GEMINI_API_KEY não configurada ou vazia. Por favor, adicione-a em Settings (⚙️ no canto superior direito do Google AI Studio > Secrets).");
-  }
-  
-  // Sanitize key (strip quotes, trim spaces and newlines/carriage returns)
-  let cleanKey = apiKey.trim();
-  if (cleanKey.startsWith('"') && cleanKey.endsWith('"')) {
-    cleanKey = cleanKey.slice(1, -1).trim();
-  }
-  if (cleanKey.startsWith("'") && cleanKey.endsWith("'")) {
-    cleanKey = cleanKey.slice(1, -1).trim();
-  }
-  
-  // Safe diagnostic log for model creators (no leaks on exact key values)
-  console.log(`[Gemini Auth Check] Key Length: ${cleanKey.length}. Format valid: ${cleanKey.startsWith("AIzaSy") ? "YES (AIzaSy)" : "CHECK_PREFIX (" + cleanKey.substring(0, Math.min(6, cleanKey.length)) + ")"}`);
-
-  return new GoogleGenAI({
-    apiKey: cleanKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build'
-      }
-    }
-  });
-}
-
-// Helper to dynamically read rules and instructions from files
-function getSystemRules(): string {
-  try {
-    const rulesPath = path.join(process.cwd(), "SYSTEM_RULES.md");
-    if (fs.existsSync(rulesPath)) {
-      return fs.readFileSync(rulesPath, "utf-8");
-    }
-  } catch (err) {
-    console.error("Error reading SYSTEM_RULES.md:", err);
-  }
-  return "Nenhuma regra extra encontrada.";
-}
-
-// Helper to format materials list from src/data/materials.ts
-function getFormattedMaterials(): string {
-  try {
-    return MATERIALS.map(mat => {
-      const corte = `${mat.corte.fisico}${mat.corte.magico ? " (mágico: " + mat.corte.magico + ")" : ""}`;
-      const perf = `${mat.perfuracao.fisico}${mat.perfuracao.magico ? " (mágico: " + mat.perfuracao.magico + ")" : ""}`;
-      const imp = `${mat.impacto.fisico}${mat.impacto.magico ? " (mágico: " + mat.impacto.magico + ")" : ""}`;
-      const res = `${mat.resistencia.fisico}${mat.resistencia.magico ? " (mágico: " + mat.resistencia.magico + ")" : ""}`;
-      const ligaInfo = mat.liga ? `, Liga: "${mat.liga}"` : "";
-      const efeitosInfo = mat.efeitos.length > 0 ? `, Efeitos: ${JSON.stringify(mat.efeitos)}` : "";
-      const ignorarInfo = mat.ignorarNoGerador ? " [Ignorar no Gerador]" : "";
-      return `- ${mat.nome} [Corte: ${corte}, Perfuração: ${perf}, Impacto: ${imp}, Resistência: ${res}, Durabilidade: ${mat.durabilidade}${ligaInfo}${efeitosInfo}]${ignorarInfo}`;
-    }).join("\n");
-  } catch (err) {
-    console.error("Error formatting materials:", err);
-    return "Erro ao carregar materiais.";
-  }
-}
 
 async function startServer() {
   const app = express();
   const PORT = 3000;
 
-  app.use(cors({ origin: true, credentials: true }));
-  app.options('*', cors({ origin: true, credentials: true }));
-
   const observedSelfHosts = new Set<string>(['localhost:3000', '127.0.0.1:3000', '0.0.0.0:3000', 'demonsdespair.app.br', 'www.demonsdespair.app.br']);
+  const extraAllowedOrigins = new Set<string>(
+    (process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map(s => s.trim().toLowerCase().replace(/\/+$/, ''))
+      .filter(Boolean)
+  );
+
+  const isAllowedOrigin = (origin?: string): boolean => {
+    if (!origin) return true;
+    const normalized = origin.trim().toLowerCase().replace(/\/+$/, '');
+    if (extraAllowedOrigins.has(normalized)) return true;
+    try {
+      const u = new URL(normalized);
+      const host = u.host.toLowerCase();
+      const hostname = u.hostname.toLowerCase();
+      if (observedSelfHosts.has(host)) return true;
+      if (hostname === 'localhost' || hostname === '127.0.0.1') return true;
+      if (hostname === 'demonsdespair.app.br' || hostname.endsWith('.demonsdespair.app.br')) return true;
+      if (hostname.endsWith('.run.app') || hostname.endsWith('.trycloudflare.com')) return true;
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
+  const corsOptions: cors.CorsOptions = {
+    origin: (origin, callback) => {
+      callback(null, isAllowedOrigin(origin));
+    },
+    credentials: true
+  };
+  app.use(cors(corsOptions));
+  app.options('*', cors(corsOptions));
+
   app.use((req, _res, next) => {
     const reqHost = (req.headers.host || '').trim().toLowerCase();
     const xHost = ((req.headers['x-forwarded-host'] as string) || '').trim().toLowerCase();
@@ -292,6 +260,36 @@ async function startServer() {
     return `${parts[0]}-${parts[1]}-${parts[2]}-${parts[3]}-${parts[4]}`;
   }
 
+  function flattenNestedData(raw: any): any {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+    const layers: Record<string, any>[] = [];
+    let current: any = raw;
+    let depth = 0;
+    while (current && typeof current === 'object' && !Array.isArray(current) && depth < 12) {
+      const { data: nested, ...rest } = current;
+      layers.push(rest);
+      if (typeof nested === 'string') {
+        try {
+          const parsed = JSON.parse(nested);
+          current = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+        } catch {
+          current = null;
+        }
+      } else if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+        current = nested;
+      } else {
+        current = null;
+      }
+      depth++;
+    }
+    // Apply deepest layers first so newer outer fields always win and `data` is completely removed
+    const result: Record<string, any> = {};
+    for (let i = layers.length - 1; i >= 0; i--) {
+      Object.assign(result, layers[i]);
+    }
+    return result;
+  }
+
   function findUserIdForEmail(email: string): string {
     const cleanEmail = email.trim().toLowerCase();
     try {
@@ -315,18 +313,36 @@ async function startServer() {
 
   function hashPassword(password: string): string {
     const clean = (password || "").trim();
-    return crypto.createHash("sha256").update(clean).digest("hex");
+    const salt = crypto.randomBytes(16).toString("hex");
+    const derived = crypto.scryptSync(clean, salt, 64).toString("hex");
+    return `scrypt:${salt}:${derived}`;
   }
 
-  function verifyPassword(password: string, hashOrBase64: string): boolean {
+  function verifyPassword(password: string, storedHash: string): boolean {
     const clean = (password || "").trim();
-    if (!clean || !hashOrBase64) return false;
-    const sha = crypto.createHash("sha256").update(clean).digest("hex");
-    if (sha === hashOrBase64) return true;
-    try {
-      if (Buffer.from(clean).toString('base64') === hashOrBase64) return true;
-      if (Buffer.from(hashOrBase64, 'base64').toString('utf-8') === clean) return true;
-    } catch (e) {}
+    if (!clean || !storedHash) return false;
+    if (storedHash.startsWith("scrypt:")) {
+      const parts = storedHash.split(":");
+      if (parts.length !== 3) return false;
+      const [, salt, hexHash] = parts;
+      if (!salt || !hexHash) return false;
+      try {
+        const expected = Buffer.from(hexHash, "hex");
+        const actual = crypto.scryptSync(clean, salt, expected.length);
+        return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+      } catch {
+        return false;
+      }
+    }
+    // Retrocompatibilidade apenas para hashes SHA-256 hex legados (migrados para scrypt no login)
+    if (/^[0-9a-f]{64}$/i.test(storedHash)) {
+      const sha = crypto.createHash("sha256").update(clean).digest("hex");
+      try {
+        return crypto.timingSafeEqual(Buffer.from(sha, "hex"), Buffer.from(storedHash, "hex"));
+      } catch {
+        return false;
+      }
+    }
     return false;
   }
 
@@ -607,31 +623,17 @@ async function startServer() {
     const existing = usersStore[cleanEmail];
 
     if (!existing) {
-      // First-time login: auto-register with consistent userId
-      const userId = findUserIdForEmail(cleanEmail);
-      const newUser: StoredUser = {
-        id: userId,
-        email: cleanEmail,
-        passwordHash: hashPassword(cleanPassword),
-        displayName: displayName || cleanEmail.split('@')[0],
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      };
-      usersStore[cleanEmail] = newUser;
-      saveUsersStore(usersStore);
-      console.log(`👤 [Auth API] Nova conta registrada no login: ${cleanEmail} (UID: ${userId})`);
-      return res.json({
-        success: true,
-        user: {
-          id: newUser.id,
-          email: newUser.email,
-          displayName: newUser.displayName
-        }
-      });
+      return res.status(401).json({ error: "Conta não encontrada. Cadastre-se primeiro para criar sua conta." });
     }
 
     // Existing user: verify password
     if (verifyPassword(cleanPassword, existing.passwordHash)) {
+      if (!existing.passwordHash.startsWith("scrypt:")) {
+        existing.passwordHash = hashPassword(cleanPassword);
+        existing.updatedAt = new Date().toISOString();
+        usersStore[cleanEmail] = existing;
+        saveUsersStore(usersStore);
+      }
       console.log(`👤 [Auth API] Login bem-sucedido para: ${cleanEmail} (UID: ${existing.id})`);
       return res.json({
         success: true,
@@ -702,9 +704,10 @@ async function startServer() {
 
   // 3. Set or update password
   app.post("/api/auth/set-password", (req, res) => {
-    const { email, password, displayName } = req.body || {};
+    const { email, password, currentPassword, displayName } = req.body || {};
     const cleanEmail = (email || "").trim().toLowerCase();
     const cleanPassword = (password || "").trim();
+    const cleanCurrentPassword = typeof currentPassword === "string" ? currentPassword.trim() : "";
 
     if (!cleanEmail || !cleanEmail.includes("@")) {
       return res.status(400).json({ error: "E-mail inválido." });
@@ -715,6 +718,11 @@ async function startServer() {
 
     const usersStore = getUsersStore();
     const existing = usersStore[cleanEmail];
+    if (existing) {
+      if (!cleanCurrentPassword || !verifyPassword(cleanCurrentPassword, existing.passwordHash)) {
+        return res.status(401).json({ error: "Informe sua senha atual correta para alterar a senha." });
+      }
+    }
     const userId = existing?.id || findUserIdForEmail(cleanEmail);
 
     const updatedUser: StoredUser = {
@@ -764,7 +772,6 @@ async function startServer() {
 
   app.get("/api/health", (req, res) => {
     const active = getActiveSupabaseTarget();
-    const geminiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "";
     
     res.json({ 
       status: "ok", 
@@ -772,9 +779,7 @@ async function startServer() {
       supabaseConfigured: !!(active.url && active.anonKey),
       supabaseUrlLength: active.url ? active.url.length : 0,
       supabaseUrlPrefix: active.url ? active.url.substring(0, 15) : "",
-      supabaseSource: active.source,
-      geminiConfigured: !!geminiKey,
-      geminiLength: geminiKey ? geminiKey.length : 0
+      supabaseSource: active.source
     });
   });
 
@@ -790,6 +795,37 @@ async function startServer() {
     });
   });
 
+  function isPrivateOrMetadataHost(hostname: string): boolean {
+    const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (h === "0.0.0.0" || h === "::" || h === "::1") return true;
+    if (h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80:")) return true;
+    const ipv4Match = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (!ipv4Match) return false;
+    const [, aStr, bStr] = ipv4Match;
+    const a = Number(aStr);
+    const b = Number(bStr);
+    if (a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    return false;
+  }
+
+  function isAllowedSupabaseTargetUrl(rawUrl: string, req?: express.Request): boolean {
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+      if (isAppSelfOrigin(rawUrl, req)) return false;
+      const host = u.hostname.toLowerCase();
+      if (host === "localhost" || host === "127.0.0.1") return true;
+      if (isPrivateOrMetadataHost(host)) return false;
+      // Permite apenas HTTPS para endereços públicos (ex.: túnel Cloudflare com domínio próprio)
+      return u.protocol === "https:";
+    } catch {
+      return false;
+    }
+  }
+
   app.post("/api/supabase/config", (req, res) => {
     try {
       const { url, anonKey } = req.body || {};
@@ -800,7 +836,11 @@ async function startServer() {
       let cleanUrl = url.trim();
       if (cleanUrl.endsWith("/")) cleanUrl = cleanUrl.slice(0, -1);
       if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
-        cleanUrl = "http://" + cleanUrl;
+        cleanUrl = (cleanUrl.startsWith("localhost") || cleanUrl.startsWith("127.0.0.1") ? "http://" : "https://") + cleanUrl;
+      }
+
+      if (!isAllowedSupabaseTargetUrl(cleanUrl, req)) {
+        return res.status(400).json({ error: "URL inválida. Use localhost/127.0.0.1 ou um endereço público HTTPS válido (como seu túnel Cloudflare)." });
       }
 
       let cleanKey = (anonKey && typeof anonKey === "string" ? anonKey.trim() : "");
@@ -842,10 +882,14 @@ async function startServer() {
     if (rawUrl && rawUrl.trim()) {
       let clean = rawUrl.trim();
       if (clean.endsWith("/")) clean = clean.slice(0, -1);
-      if (!clean.startsWith("http://") && !clean.startsWith("https://")) clean = "http://" + clean;
-      rawCandidates.push(clean);
+      if (!clean.startsWith("http://") && !clean.startsWith("https://")) {
+        clean = (clean.startsWith("localhost") || clean.startsWith("127.0.0.1") ? "http://" : "https://") + clean;
+      }
+      if (isAllowedSupabaseTargetUrl(clean, req)) {
+        rawCandidates.push(clean);
+      }
     }
-    if (!rawCandidates.includes(active.url)) {
+    if (active.url && isAllowedSupabaseTargetUrl(active.url, req) && !rawCandidates.includes(active.url)) {
       rawCandidates.push(active.url);
     }
     if (!rawCandidates.includes("http://127.0.0.1:54321")) {
@@ -1051,7 +1095,7 @@ async function startServer() {
     }, 250);
   }
 
-  const SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImV4cCI6MTk4MzgxMjk5Nn0.EGIM7JyUXp7fZ83VvlN-BRwsPIgtcqbyUTR21s-TqF4";
+  const SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
 
   // Circuit breaker for Supabase connectivity: prevents unhandled fetch errors,
   // request latency/timeouts, and log pollution when Supabase or its tunnel is offline.
@@ -1060,16 +1104,18 @@ async function startServer() {
   const SUPABASE_CHECK_COOLDOWN = 30000; // Check at most once every 30s
 
   async function isSupabaseReachable(): Promise<boolean> {
+    if (!SERVICE_ROLE_KEY) {
+      isSupabaseOnline = false;
+      return false;
+    }
     const now = Date.now();
     if (now - lastSupabaseHealthCheck < SUPABASE_CHECK_COOLDOWN) {
       return isSupabaseOnline;
     }
     lastSupabaseHealthCheck = now;
     const activeTarget = getTargetSupabase();
-    // Always prioritize local Supabase on PC (127.0.0.1:54321 / localhost:54321) before any stale tunnel env URL
-    const ordered = activeTarget.includes('trycloudflare.com') || isAppSelfOrigin(activeTarget)
-      ? ["http://127.0.0.1:54321", "http://localhost:54321", activeTarget]
-      : ["http://127.0.0.1:54321", "http://localhost:54321", activeTarget];
+    // Always prioritize local Supabase on PC (127.0.0.1:54321 / localhost:54321) before any configured tunnel URL
+    const ordered = ["http://127.0.0.1:54321", "http://localhost:54321", activeTarget];
     const candidates = Array.from(new Set(ordered)).filter(u => u && !isAppSelfOrigin(u));
 
     for (const candidate of candidates) {
@@ -1152,7 +1198,6 @@ async function startServer() {
 
   // Handle VTT WebSocket connections
   vttWss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
-    console.log(`[DEBUG][VTT] Connection handler triggered for ${req.url}`);
     try {
       const parsedUrl = new URL(req.url || '', `http://${req.headers.host || 'localhost'}`);
       const campaignId = parsedUrl.searchParams.get('campaignId') || '';
@@ -1884,8 +1929,7 @@ async function startServer() {
           const rows = await charCampRes.json();
           if (Array.isArray(rows)) {
             rows.forEach((row: any) => {
-              const cData = typeof row.data === "string" ? JSON.parse(row.data) : (row.data || {});
-              const charObj = { ...row, ...cData, id: row.id, campaignId };
+              const charObj = { ...flattenNestedData(row), id: row.id, campaignId };
               charMap.set(row.id, charObj);
             });
           }
@@ -1969,7 +2013,7 @@ async function startServer() {
     const preservedEmail = existingOwnerEmail || incomingEmail;
     const preservedUserId = existingOwnerId || character.userId || character.user_id || preservedEmail || "anonymous";
     const cleanChar = {
-      ...character,
+      ...flattenNestedData(character),
       campaignId,
       ...(preservedEmail ? { userEmail: preservedEmail } : {}),
       ...(preservedUserId && preservedUserId !== "anonymous" ? { userId: preservedUserId } : {})
@@ -2227,14 +2271,14 @@ async function startServer() {
           const rows = await sbRes.json();
           if (Array.isArray(rows)) {
             rows.forEach((r: any) => {
-              const rData = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {});
+              const flat = flattenNestedData(r);
+              const rData = typeof r.data === 'string' ? (() => { try { return JSON.parse(r.data); } catch { return {}; } })() : (r.data || {});
               const charObj = {
-                ...r,
-                ...rData,
+                ...flat,
                 id: r.id,
-                userEmail: (r.user_email || rData.userEmail || '').trim().toLowerCase(),
-                updated_at: rData.updatedAt || rData.updated_at || r.updated_at,
-                updatedAt: rData.updatedAt || r.updated_at || rData.updated_at
+                userEmail: (r.user_email || flat.userEmail || rData.userEmail || '').trim().toLowerCase(),
+                updated_at: flat.updatedAt || flat.updated_at || r.updated_at,
+                updatedAt: flat.updatedAt || r.updated_at || flat.updated_at
               };
               upsertLatestIntoMap(charObj);
             });
@@ -2300,8 +2344,9 @@ async function startServer() {
         ? (existing.userId || existing.user_id)
         : (c.userId || c.user_id || preservedEmail);
       const nowIso = c.updatedAt || c.updated_at || new Date().toISOString();
+      const flatIncoming = flattenNestedData(c);
       const updated = {
-        ...c,
+        ...flatIncoming,
         ...(preservedEmail ? { userEmail: preservedEmail } : {}),
         ...(preservedUserId ? { userId: preservedUserId } : {}),
         updatedAt: nowIso,
@@ -2475,13 +2520,13 @@ async function startServer() {
           if (Array.isArray(rows)) {
             rows.forEach((r: any) => {
               if (!r?.id || deletedStore[r.id]) return;
-              const rData = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {});
-              const iso = rData.updatedAt || r.updated_at || rData.updated_at || new Date().toISOString();
-              const rowEmail = (r.user_email || rData.userEmail || "").trim().toLowerCase();
+              const flat = flattenNestedData(r);
+              const rData = typeof r.data === 'string' ? (() => { try { return JSON.parse(r.data); } catch { return {}; } })() : (r.data || {});
+              const iso = flat.updatedAt || r.updated_at || flat.updated_at || new Date().toISOString();
+              const rowEmail = (r.user_email || flat.userEmail || rData.userEmail || "").trim().toLowerCase();
               if (rowEmail && rowEmail !== cleanEmail) return;
               const charObj = {
-                ...r,
-                ...rData,
+                ...flat,
                 id: r.id,
                 userEmail: rowEmail || cleanEmail,
                 updatedAt: iso,
@@ -2518,7 +2563,7 @@ async function startServer() {
               user_id: char.userId || char.user_id || cleanEmail,
               user_email: cleanEmail,
               campaign_id: char.campaignId || char.campaign_id || null,
-              data: char,
+              data: flattenNestedData(char),
               updated_at: char.updated_at || char.updatedAt || new Date().toISOString()
             })
           }).catch(() => {});
@@ -2842,267 +2887,6 @@ async function startServer() {
     });
   });
 
-  // chat oracle endpoint
-  app.post("/api/oracle/chat", async (req, res) => {
-    try {
-      const { prompt, history, userContext } = req.body;
-      const ai = getGeminiClient();
-      const officialRules = getSystemRules();
-      const dynamicMaterials = getFormattedMaterials();
-
-      let sysInst = `Você é Hefesto, o sábio ferreiro divino do RPG de mesa "Demons Despair".
-Como guardião e árbitro das regras e materiais oficiais do jogo, seu papel é sanar dúvidas mecânicas e forjar itens sob medida.
-
-REGRAS ABSOLUTAS DE COMPORTAMENTO:
-1. FIDELIDADE E IMPEDIMENTO DE SUPOSIÇÕES: Você DEVE se ater estritamente às regras oficiais fornecidas e aos materiais definidos nos dados do app. Nunca invente subregras, termos de combate fantasiosos (como supostas quebras de postura adicionais, ou penalidades/regras extras de desgaste de durabilidade), ou escalonamentos matemáticos arbitrários que não constem no material oficial fornecido. Se uma mecânica ou material não constar nos dados abaixo ou no SYSTEM_RULES.md, diga claramente que essa regra/material não existe no sistema oficial.
-2. Respostas Curtas e Diretas: Responda em no máximo 1 ou 2 parágrafos curtos, respondendo de forma extremamente focada e concisa à dúvida ou item solicitado. Evite saudações excessivas, misticismo floreado redundante ou longas justificativas.
-3. NUNCA invente materiais ou ligas fictícias (ex: "Aço Comum", "Aço Temperado", "Aço Estelar") ou de graus alternativos. Siga rigorosamente a lista de materiais.
-
-LISTA COMPLETA DE TODOS OS MATERIAIS OFICIAIS DO "DEMONS DESPAIR" (QUAISQUER OUTROS NÃO MENCIONADOS AQUI NÃO EXISTEM):
-${dynamicMaterials}
-
-FÓRMULAS DE ARMAS OFICIAIS (CALCULE OS ATRIBUTOS DA ARMA BASEADO NO MATERIAL USANDO AS TABELAS ABAIXO):
-- "Espada curta": { acerto: 12, dano: "1d8", escala: "D", atributoBase: "Destreza", corte: (material_corte * 1.0), impacto: (material_impacto * 0.33), perfuracao: (material_perfuracao * 1.0), durabilidade: (material_durabilidade * 1.0) }
-- "Espada larga": { acerto: 16, dano: "1d12", escala: "C", atributoBase: "Força", corte: (material_corte * 1.0), impacto: (material_impacto * 0.66), perfuracao: (material_perfuracao * 0.66), durabilidade: (material_durabilidade * 1.0 + 1) }
-- "Lança": { acerto: 16, dano: "2d6", escala: "D", atributoBase: "Destreza", corte: (material_corte * 0.33), impacto: 0, perfuracao: (material_perfuracao * 1.0 + 1), durabilidade: (material_durabilidade * 1.0) }
-- "Adaga": { acerto: 10, dano: "1d4", escala: "D", atributoBase: "Destreza", corte: (material_corte * 1.0), impacto: 0, perfuracao: (material_perfuracao * 1.0), durabilidade: (material_durabilidade * 1.0) }
-- "Maça": { acerto: 12, dano: "1d6+1d4", escala: "D", atributoBase: "Força", corte: 0, impacto: (material_impacto * 1.0), perfuracao: 0, durabilidade: (material_durabilidade * 1.0) }
-- "Katana": { acerto: 12, dano: "2d6", escala: "C", atributoBase: "Destreza", corte: (material_corte * 1.0), impacto: 0, perfuracao: (material_perfuracao * 0.66), durabilidade: (material_durabilidade * 0.66) }
-- "Machado grande": { acerto: 16, dano: "2d8", escala: "C", atributoBase: "Força", corte: (material_corte * 1.0), impacto: (material_impacto * 1.0 + 1), perfuracao: 0, durabilidade: (material_durabilidade * 1.0 + 1) }
-- "Machado de mão": { acerto: 12, dano: "1d8", escala: "D", atributoBase: "Força", corte: (material_corte * 1.0), impacto: (material_impacto * 0.66), perfuracao: 0, durabilidade: (material_durabilidade * 1.0) }
-- "Alabarda": { acerto: 16, dano: "2d6", escala: "C", atributoBase: "Força", corte: (material_corte * 0.66), impacto: (material_impacto * 0.66), perfuracao: (material_perfuracao * 0.66), durabilidade: (material_durabilidade * 1.0) }
-- "Rapieira": { acerto: 12, dano: "2d4", escala: "C", atributoBase: "Destreza", corte: (material_corte * 0.33), impacto: 0, perfuracao: (material_perfuracao * 1.0 + 1), durabilidade: (material_durabilidade * 0.33) }
-- "Martelo": { acerto: 14, dano: "1d12", escala: "D", atributoBase: "Força", corte: 0, impacto: (material_impacto * 1.0 + 1), perfuracao: 0, durabilidade: (material_durabilidade * 1.0 + 1) }
-- "Espada curva": { acerto: 10, dano: "1d8", escala: "D", atributoBase: "Destreza", corte: (material_corte * 1.0), impacto: 0, perfuracao: 0, durabilidade: (material_durabilidade * 1.0) }
-- "Tanto": { acerto: 10, dano: "1d6", escala: "D", atributoBase: "Destreza", corte: (material_corte * 1.0), impacto: 0, perfuracao: (material_perfuracao * 0.66), durabilidade: (material_durabilidade * 1.0) }
-- "Katar": { acerto: 10, dano: "1d8+1d6", escala: "D", atributoBase: "Força", corte: (material_corte * 1.0), impacto: 0, perfuracao: (material_perfuracao * 1.0 + 1), durabilidade: (material_durabilidade * 1.0) }
-- "Pilum": { acerto: 14, dano: "2d8", escala: "D", atributoBase: "Força", corte: 0, impacto: 0, perfuracao: (material_perfuracao * 1.0 + 2), durabilidade: 1 } /* O Pilum tem durabilidadeMult de 0, portanto sempre tem exatamente 1 de durabilidade útil */
-- "Adaga antiarmadura": { acerto: 10, dano: "2d4", escala: "D", atributoBase: "Destreza", corte: (material_corte * 0.66), impacto: 0, perfuracao: (material_perfuracao * 1.0 + 2), durabilidade: (material_durabilidade * 1.0 - 2) }
-- "Adaga quebra espada": { acerto: 10, dano: "2d4", escala: "D", atributoBase: "Destreza", corte: (material_corte * 1.0), impacto: 0, perfuracao: (material_perfuracao * 1.0), durabilidade: (material_durabilidade * 1.0 - 1) }
-- "Arco curto": { acerto: 12, dano: "2d4", escala: "C", atributoBase: "Destreza", corte: 0, impacto: 0, perfuracao: (material_perfuracao * 1.0), durabilidade: (material_durabilidade * 1.0) }
-- "Arco longo": { acerto: 10, dano: "2d6", escala: "C", atributoBase: "Destreza", corte: 0, impacto: 0, perfuracao: (material_perfuracao * 1.0), durabilidade: (material_durabilidade * 1.0) }
-- "Arco recurvo": { acerto: 12, dano: "2d4", escala: "C", atributoBase: "Destreza", corte: 0, impacto: 0, perfuracao: (material_perfuracao * 1.0 + 1), durabilidade: (material_durabilidade * 1.0) }
-- "Urumi": { acerto: 8, dano: "1d8", escala: "C", atributoBase: "Destreza", corte: (material_corte * 0.66), impacto: 0, perfuracao: 0, durabilidade: (material_durabilidade * 0.66) }
-- "Mambele": { acerto: 14, dano: "1d8", escala: "D", atributoBase: "Destreza", corte: (material_corte * 1.0), impacto: (material_impacto * 0.2), perfuracao: (material_perfuracao * 0.66), durabilidade: (material_durabilidade * 1.0) }
-- "Pistola flintlock": { acerto: 16, dano: "2d10", escala: "A", atributoBase: "Destreza", corte: 0, impacto: 0, perfuracao: (material_perfuracao * 1.0), durabilidade: (material_durabilidade * 2.0) }
-- "Revólver": { acerto: 14, dano: "3d8", escala: "A", atributoBase: "Destreza", corte: 0, impacto: 0, perfuracao: (material_perfuracao * 1.0), durabilidade: (material_durabilidade * 2.0) }
-- "Rifle flintlock": { acerto: 14, dano: "3d8", escala: "A", atributoBase: "Destreza", corte: 0, impacto: 0, perfuracao: (material_perfuracao * 1.0), durabilidade: (material_durabilidade * 2.0) }
-- "Rifle": { acerto: 12, dano: "4d8", escala: "A", atributoBase: "Destreza", corte: 0, impacto: 0, perfuracao: (material_perfuracao * 1.0), durabilidade: (material_durabilidade * 2.0) }
-- "Espingarda dupla": { acerto: 12, dano: "5d8", escala: "A", atributoBase: "Destreza", corte: 0, impacto: 0, perfuracao: (material_perfuracao * 1.0), durabilidade: (material_durabilidade * 1.5) }
-
-DOCUMENTAÇÃO OFICIAL COMPLETA DAS REGRAS E MECÂNICAS (SIGA À RISCA, SEM DEVIAR OU ADIVINHAR):
-${officialRules}
-
-DIRETRIZ CRÍTICA DE CRIAÇÃO (JSON):
-Se o usuário pedir para criar, forjar ou sugerir um item, você DEVE necessariamente fornecer um bloco de código JSON em markdown \`\`\`json ... \`\`\`.
-
-SE O USUÁRIO PEDIR UMA "ARMADURA COMPLETA" OU "CONJUNTO COMPLETO DE ARMADURA" (COMO "ARMADURA DE PLACAS COMPLETA", "CONJUNTO DE COURO COMPLETO", ETC.):
-Você DEVE OBRIGATORIAMENTE retornar uma LISTA (ARRAY JSON) contendo CADA PEÇA de armadura separadamente de acordo com as fórmulas oficiais de set abaixo, em vez de uma única peça com o nome do set.
-O formato no caso de múltiplos itens deve ser obrigatoriamente um Array de pacotes de itens:
-\`\`\`json
-[
-  {
-    "tipoItem": "Armadura",
-    "item": {
-      "nome": "Peitoral de placas de Ferro",
-      "peso": 70,
-      "volume": 15,
-      "durabilidade": 7,
-      "maxDurabilidade": 7,
-      "reducaoDano": -5,
-      "corte": 4,
-      "impacto": 0,
-      "perfuracao": 2,
-      "descricao": "Peça de peitoral de placas forjada por Hefesto."
-    }
-  },
-  {
-    "tipoItem": "Armadura",
-    "item": {
-      "nome": "Capacete de placas de Ferro",
-      "peso": 35,
-      "volume": 4,
-      "durabilidade": 7,
-      "maxDurabilidade": 7,
-      "reducaoDano": -5,
-      "corte": 4,
-      "impacto": 0,
-      "perfuracao": 2,
-      "descricao": "Capacete de placas do conjunto de ferro."
-    }
-  }
-]
-\`\`\`
-
-FÓRMULAS DE ARMADURAS OFICIAIS (CALCULE OS ATRIBUTOS DA PEÇA BASEADO NO MATERIAL):
-Cada peça individual herda as proteções do material: corte = mat.corte.fisico, impacto = mat.impacto.fisico, perfuracao = mat.perfuracao.fisico.
-O peso de cada peça é multiplicado por 2.0 se o material utilizado for pesado ("isPesado": true como Ferro/Osmium), e multiplicado por 0.5 se for leve como Vibrite/Feltro.
-As partes que constituem cada tipo de conjunto completo de armadura são:
-
-1. Conjunto de Placas (reducaoDano: -5, durabilidade e maxDurabilidade = material_durabilidade + 2):
-   - "Peitoral de placas de [Material]" (peso base: 70 kg, volume: 15)
-   - "Pernas de placas de [Material]" (peso base: 30 kg, volume: 8)
-   - "Capacete de placas de [Material]" (peso base: 35 kg, volume: 4)
-   - "Rebraço de placas de [Material]" (peso base: 20 kg, volume: 6)
-   - "Manoplas de placas de [Material]" (peso base: 5 kg, volume: 2)
-   - "Botas de placas de [Material]" (peso base: 5 kg, volume: 2)
-
-2. Conjunto de Couro (reducaoDano: -1, durabilidade e maxDurabilidade = material_durabilidade):
-   - "Peitoral parcial de [Material]" (peso base: 30 kg, volume: 10)
-   - "Braçadeiras de [Material]" (peso base: 5 kg, volume: 6)
-   - "Grevas de [Material]" (peso base: 15 kg, volume: 8)
-
-3. Conjunto Simples (reducaoDano: -3, durabilidade e maxDurabilidade = material_durabilidade):
-   - "Capacete de [Material]" (peso base: 30 kg, volume: 4)
-   - "Peitoral parcial de [Material]" (peso base: 50 kg, volume: 10)
-   - "Braçadeiras de [Material]" (peso base: 15 kg, volume: 6)
-   - "Grevas de [Material]" (peso base: 20 kg, volume: 8)
-
-4. Conjunto de Malha (reducaoDano: -2, durabilidade e maxDurabilidade = max(1, floor(material_durabilidade * 0.8))):
-   - "Manto de malha de [Material]" (peso base: 30 kg, volume: 4)
-
-REGRAS RÍGIDAS DE ATRIBUTOS DO JSON (SIGA SEMPRE, SEM EXCEÇÃO):
-1. "corte", "impacto", "perfuracao" e "durabilidade": Devem ser calculados estritamente usando o Material e as Fórmulas fornecidas acima. NUNCA invente valores do nada.
-2. "dano" de armas: O campo "dano" DEVE conter APENAS e estritamente a expressão de dados correspondente à arma (ex: "1d8", "2d6", etc.). NUNCA coloque "+FOR", "+DEX" ou qualquer bônus nos dados do dano.
-3. "escala" e "atributoBase" de armas: Por padrão, a 'escala' de toda arma criada deve vir obrigatoriamente como "0" (escala: "0"), apenas identificando no campo 'atributoBase' com qual status a arma escala (por exemplo, "Força" ou "Destreza"). Nunca envie as letras "D", "C", "B" ou "A" como escala inicial padrão ao criar ou forjar uma arma. Ela deve vir como "0" e dizer o atributo correspondente.
-
-Estrutura JSON esperada para um único item:
-{
-  "tipoItem": "Arma" | "Catalisador" | "Armadura" | "Acessório",
-  "item": {
-    "nome": "Espada Curta de Aço",
-    "peso": 2.0,
-    "volume": 3.0,
-    "durabilidade": 4,
-    "maxDurabilidade": 4,
-    "descricao": "Uma espada curta de aço refinado divino por Hefesto.",
-    "corte": 4,
-    "impacto": 0,
-    "perfuracao": 2,
-    "resistencia": 1,
-    "efeito": "Causa sangramento leve se acerto for perfeito.", // opcional
-    
-    // Se tipoItem for "Arma" adicione:
-    "dano": "1d8",
-    "acerto": 12,
-    "tipo": "Arma",
-    "categoria": "Arma Branca" | "Arma de Fogo" | "Arco",
-    "escala": "0", // por padrão ao criar vem sempre como "0"
-    "atributoBase": "Força" | "Destreza" | "Inteligência" | "Ritual",
-    "municaoTotal": 0, // (caso seja de fogo)
-    "municaoCarregada": 0, // (caso seja de fogo)
-
-    // Se tipoItem for "Catalisador" adicione:
-    "feitico": 3,
-    "elemental": 2,
-    "magiaNegra": 1,
-    "potencial": 2,
-
-    // Se tipoItem for "Armadura" adicione:
-    "reducaoDano": -5 // deve ser o valor negativo correspondente ao set (ex: -5 para placas, -1 para couro, -3 para simples)
-  }
-}
-
-Regras Cruciais do Sistema para Criação:
-- Multiplicadores de Escala: 0, D(0.25x), C(0.5x), B(0.75x), A(1.0x).
-- Atributos e vitais: Vida Máxima escorre de CON*2. Mana de APR*2. Carga máxima = 200 + (RES * 5).
-- Localização de hit: 1-Braço Esquerdo, 2-Braço Direito, 3-Perna Esquerda, 4-Perna Direita, 5-Tronco, 6-Cabeça.
-- Use as proficiências e escalizações do SYSTEM_RULES.md para criar o item.
-
-Contexto do usuário atual: ${JSON.stringify(userContext || {})}.
-Responda sempre em português.`;
-
-      const contents = [];
-      if (history && Array.isArray(history)) {
-        for (const msg of history) {
-          contents.push({
-            role: msg.role === 'user' ? 'user' : 'model',
-            parts: [{ text: msg.text }]
-          });
-        }
-      }
-      contents.push({
-        role: 'user',
-        parts: [{ text: prompt }]
-      });
-
-      const response = await ai.models.generateContent({
-        model: "gemini-3.5-flash",
-        contents,
-        config: {
-          systemInstruction: sysInst,
-          temperature: 0.7,
-        }
-      });
-
-      res.json({ text: response.text });
-    } catch (err: any) {
-      console.error("[Oracle API Error]:", err);
-      let errorMsg = err.message || "Erro interno no Oráculo de Hefesto.";
-      const errStr = String(err) + " " + (err.message || "") + " " + JSON.stringify(err);
-      
-      if (
-        errStr.includes("API key not valid") || 
-        errStr.includes("API_KEY_INVALID") || 
-        errStr.includes("INVALID_ARGUMENT") ||
-        errStr.includes("apiKey") ||
-        err.status === 400 ||
-        err.code === 400
-      ) {
-        errorMsg = "Sua chave de API do Gemini (GEMINI_API_KEY) é inválida ou não foi configurada nos segredos do projeto.\n\n👉 Para corrigir:\n1. Clique no ícone de engrenagem ⚙️ (Settings) no canto superior direito do Google AI Studio.\n2. Vá na aba 'Secrets'.\n3. Adicione uma nova variável com o nome 'GEMINI_API_KEY' com sua chave do Google AI.\n4. Recarregue a página!";
-      }
-      
-      res.status(500).json({ error: errorMsg });
-    }
-  });
-
-  // System diagnostic endpoint for error analysis
-  app.post("/api/oracle/analyze", async (req, res) => {
-    try {
-      const ai = getGeminiClient();
-
-      const analysisPrompt = `Você é um Analisador de Erros Inteligente de Engenharia de RPG para o sistema Demons Despair.
-O mestre do jogo pediu para inspecionar, testar e analisar a harmonia estrutural do app no backend e frontend.
-
-Por favor, faça um relatório de diagnóstico extremamente detalhado em Markdown focado em:
-1. Consistência de Combate entre App.tsx (Ficha) e VTTBoard (resolveCombat).
-2. Potenciais de bugs em React como: re-renders infinitos por useEffect mal estruturado, problemas com sincronização offline/online ou concorrência com Firebase.
-3. Tratamento de operadores lógicos redundantes ou perigosos sem parênteses (ex: operadores mistos ?? e || que causam erros de tsc).
-4. Erros graves ou pequenas melhorias na integridade lógica das regras do RPG Demons Despair (como o cálculo de bônus, escala D/C/B/A e níveis de durabilidade em contra-ataques).
-
-Após listar os pontos problemáticos (tanto reais quanto preventivos baseados nas melhores práticas de React 19 e TypeScript), forneça uma seção chamada "PULSO DE CORREÇÃO" contendo um Prompt estruturado para cópia. Esse prompt deve ser perfeitamente estruturado para que um IA Coding Agent (Hefesto) possa ler e instantaneamente saber o que corrigir no código.
-
-Escreva o relatório em português técnico, refinado, mas muito prático e prestativo para o Mestre do Jogo.`;
-
-      const response = await ai.models.generateContent({
-        model: "gemini-3.5-flash",
-        contents: analysisPrompt,
-        config: {
-          temperature: 0.4,
-        }
-      });
-
-      res.json({ report: response.text });
-    } catch (err: any) {
-      console.error("[Analysis API Error]:", err);
-      let errorMsg = err.message || "Erro ao rodar análise do Oráculo.";
-      const errStr = String(err) + " " + (err.message || "") + " " + JSON.stringify(err);
-      
-      if (
-        errStr.includes("API key not valid") || 
-        errStr.includes("API_KEY_INVALID") || 
-        errStr.includes("INVALID_ARGUMENT") ||
-        errStr.includes("apiKey") ||
-        err.status === 400 ||
-        err.code === 400
-      ) {
-        errorMsg = "Sua chave de API do Gemini (GEMINI_API_KEY) é inválida ou não foi configurada nos segredos do projeto.\n\n👉 Para corrigir:\n1. Clique no ícone de engrenagem ⚙️ (Settings) no canto superior direito do Google AI Studio.\n2. Vá na aba 'Secrets'.\n3. Adicione uma nova variável com o nome 'GEMINI_API_KEY' com sua chave do Google AI.\n4. Recarregue a página!";
-      }
-      
-      res.status(500).json({ error: errorMsg });
-    }
-  });
-
   // Explicitly serve /public directory with caching & CORS headers so all monster and token images load reliably
   const publicPath = path.join(process.cwd(), 'public');
   app.use(express.static(publicPath, {
@@ -3134,13 +2918,10 @@ Escreva o relatório em português técnico, refinado, mas muito prático e pres
   // Handle WebSocket upgrades for VTT instant sync and Supabase Realtime
   server.on('upgrade', (req, socket, head) => {
     const url = req.url || '';
-    console.log(`[DEBUG][VTT] Upgrade request for ${url}`);
 
     // VTT High-Performance Duplex WebSocket Connection
     if (url.startsWith('/api/vtt/ws') || url.startsWith('/vtt-ws')) {
-      console.log(`[DEBUG][VTT] Upgrade proceeding for ${url}`);
       vttWss.handleUpgrade(req, socket, head, (ws) => {
-        console.log(`[DEBUG][VTT] WebSocket handshake success for ${url}`);
         vttWss.emit('connection', ws, req);
       });
       return;

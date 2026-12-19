@@ -98,9 +98,7 @@ export function WeaponProperties({ item, onChange, character, updateCharacter, o
         corte: Number(ammoObj.corte) || 0,
         impacto: Number(ammoObj.impacto) || 0,
         perfuracao: Number(ammoObj.perfuracao) || 0,
-        resistencia: Number(ammoObj.resistencia) || 0,
-        dano: ammoObj.dano || item.dano || (isBow ? "1d6" : "2d6"),
-        municaoDano: ammoObj.dano
+        resistencia: Number(ammoObj.resistencia) || 0
       });
     } else {
       onChange({
@@ -109,8 +107,7 @@ export function WeaponProperties({ item, onChange, character, updateCharacter, o
         corte: 0,
         impacto: 0,
         perfuracao: 0,
-        resistencia: 0,
-        municaoDano: undefined
+        resistencia: 0
       });
     }
   };
@@ -130,8 +127,8 @@ export function WeaponProperties({ item, onChange, character, updateCharacter, o
       {/* Row 1: Dano & Acerto */}
       <div className="grid grid-cols-2 gap-2">
         <MiniInput 
-          label={(isFirearm || isBow) ? "Dano (Munição/Base)" : "Dano"} 
-          value={item.dano && item.dano !== '0' ? item.dano : (activeAmmo?.dano || item.municaoDano || item.dano || '0')} 
+          label="Dano" 
+          value={item.dano || '0'} 
           onChange={v => onChange({ dano: v })} 
         />
         <MiniInput label="Acerto" value={item.acerto || 0} type="number" onChange={v => onChange({ acerto: parseInt(v) || 0 })} />

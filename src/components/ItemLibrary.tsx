@@ -14,6 +14,8 @@ import { ArmorProperties } from './ui/ArmorProperties';
 import { CatalystProperties, AmmunitionProperties } from './TocaManager';
 import { getItemPeso } from '../rules/inventoryRules';
 import {
+  getLocalCustomItems,
+  setLocalCustomItems,
   saveItemToLibrary,
   deleteItemFromLibrary,
   syncCustomItemsLibrary,
@@ -26,6 +28,7 @@ interface ItemLibraryProps {
   onAddItemToCharacter: (characterId: string, compartmentId: string, item: any) => void;
   showToast?: (message: string, type?: "success" | "error" | "info") => void;
   user?: any;
+  currentDate?: { day: number; month: number; year: number } | null;
 }
 
 export const ItemLibrary: React.FC<ItemLibraryProps> = ({
@@ -33,17 +36,13 @@ export const ItemLibrary: React.FC<ItemLibraryProps> = ({
   activeCharId,
   onAddItemToCharacter,
   showToast,
-  user
+  user,
+  currentDate
 }) => {
+  const userEmail = (user?.email || '').trim().toLowerCase();
   const [searchTerm, setSearchTerm] = useState('');
-  const [customItems, setCustomItems] = useState<Item[]>(() => {
-    try {
-      const saved = localStorage.getItem('demons_despair_custom_items');
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [customItems, setCustomItems] = useState<Item[]>(() => getLocalCustomItems(userEmail));
+  const activeScopeRef = useRef<string>(userEmail);
 
   // Modal Send to Character
   const [itemToSend, setItemToSend] = useState<Item | null>(null);
@@ -70,19 +69,20 @@ export const ItemLibrary: React.FC<ItemLibraryProps> = ({
   const deletedLocalIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    try {
-      localStorage.setItem('demons_despair_custom_items', JSON.stringify(customItems));
-    } catch (e) {
-      console.error("Erro ao salvar itens personalizados", e);
+    if (activeScopeRef.current !== userEmail) {
+      activeScopeRef.current = userEmail;
+      setCustomItems(getLocalCustomItems(userEmail));
+      return;
     }
-  }, [customItems]);
+    setLocalCustomItems(customItems, userEmail);
+  }, [customItems, userEmail]);
 
   useEffect(() => {
-    const email = (user?.email || '').trim().toLowerCase();
-    if (!email) return;
+    if (!userEmail) return;
 
     let active = true;
-    syncCustomItemsLibrary(email, customItems).then(({ items, deletedIds }) => {
+    const initialItems = getLocalCustomItems(userEmail);
+    syncCustomItemsLibrary(userEmail, initialItems).then(({ items, deletedIds }) => {
       if (!active) return;
       deletedIds.forEach(id => deletedLocalIdsRef.current.add(id));
       setCustomItems(items);
@@ -90,7 +90,7 @@ export const ItemLibrary: React.FC<ItemLibraryProps> = ({
 
     const interval = setInterval(() => {
       if (!active) return;
-      fetchCustomItemsLibrary(email).then(serverItems => {
+      fetchCustomItemsLibrary(userEmail).then(serverItems => {
         if (!active || !serverItems) return;
         setCustomItems(prev => {
           const pendingIds = new Set(Object.keys(saveTimersRef.current));
@@ -115,7 +115,7 @@ export const ItemLibrary: React.FC<ItemLibraryProps> = ({
       active = false;
       clearInterval(interval);
     };
-  }, [user?.email]);
+  }, [userEmail]);
 
   useEffect(() => {
     if (activeCharId) {
@@ -171,16 +171,17 @@ export const ItemLibrary: React.FC<ItemLibraryProps> = ({
       return;
     }
 
-    const currentDate = { day: 1, month: 1, year: 2024 };
     const payload = {
       ...itemToSend,
       id: `item-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
       quantidade: itemToSend.quantidade || 1,
       peso: itemToSend.peso || 0,
       volume: itemToSend.volume || 0,
-      maxDurabilidade: itemToSend.maxDurabilidade || 100,
-      durabilidade: itemToSend.durabilidade || 100,
-      dataCriacao: itemToSend.isFood && !itemToSend.dataCriacao ? { ...currentDate } : itemToSend.dataCriacao
+      maxDurabilidade: itemToSend.maxDurabilidade !== undefined && itemToSend.maxDurabilidade !== null ? itemToSend.maxDurabilidade : 100,
+      durabilidade: itemToSend.durabilidade !== undefined && itemToSend.durabilidade !== null ? itemToSend.durabilidade : 100,
+      dataCriacao: itemToSend.isFood && !itemToSend.dataCriacao
+        ? (currentDate ? { ...currentDate } : undefined)
+        : itemToSend.dataCriacao
     };
 
     onAddItemToCharacter(selectedChar.id, compId, payload);
@@ -216,7 +217,7 @@ export const ItemLibrary: React.FC<ItemLibraryProps> = ({
       perfuracao: 0,
       resistencia: 0,
       categoria: cat || (tipo === 'Arma' ? 'Arma Branca' : 'Corte'),
-      reducaoDano: 0,
+      ...(tipo === 'Armadura' ? { reducaoDano: 0 } : {}),
       feitico: 0,
       elemental: 0,
       magiaNegra: 0,

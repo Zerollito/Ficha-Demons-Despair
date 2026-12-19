@@ -249,7 +249,7 @@ export const WEAPON_FORMULAS: Record<string, WeaponFormula> = {
     perfuracaoMult: 1, perfuracaoBonus: 0,
     durabilidadeMult: 2, durabilidadeBonus: 0,
     acertoBase: 16, danoBase: "2d10", pesoBase: 12, volumeBase: 4,
-    atributoBase: 'Destreza', escala: 'A'
+    atributoBase: 'Destreza', escala: '0'
   },
   "Revólver": {
     nome: "Revólver",
@@ -259,7 +259,7 @@ export const WEAPON_FORMULAS: Record<string, WeaponFormula> = {
     perfuracaoMult: 1, perfuracaoBonus: 0,
     durabilidadeMult: 2, durabilidadeBonus: 0,
     acertoBase: 14, danoBase: "3d8", pesoBase: 10, volumeBase: 4,
-    atributoBase: 'Destreza', escala: 'A'
+    atributoBase: 'Destreza', escala: '0'
   },
   "Rifle flintlock": {
     nome: "Rifle flintlock",
@@ -269,7 +269,7 @@ export const WEAPON_FORMULAS: Record<string, WeaponFormula> = {
     perfuracaoMult: 1, perfuracaoBonus: 0,
     durabilidadeMult: 2, durabilidadeBonus: 0,
     acertoBase: 14, danoBase: "3d8", pesoBase: 40, volumeBase: 14,
-    atributoBase: 'Destreza', escala: 'A'
+    atributoBase: 'Destreza', escala: '0'
   },
   "Rifle": {
     nome: "Rifle",
@@ -279,7 +279,7 @@ export const WEAPON_FORMULAS: Record<string, WeaponFormula> = {
     perfuracaoMult: 1, perfuracaoBonus: 0,
     durabilidadeMult: 2, durabilidadeBonus: 0,
     acertoBase: 12, danoBase: "4d8", pesoBase: 40, volumeBase: 12,
-    atributoBase: 'Destreza', escala: 'A'
+    atributoBase: 'Destreza', escala: '0'
   },
   "Espingarda dupla": {
     nome: "Espingarda dupla",
@@ -289,7 +289,7 @@ export const WEAPON_FORMULAS: Record<string, WeaponFormula> = {
     perfuracaoMult: 1, perfuracaoBonus: 0,
     durabilidadeMult: 1.5, durabilidadeBonus: 0,
     acertoBase: 12, danoBase: "5d8", pesoBase: 30, volumeBase: 13,
-    atributoBase: 'Destreza', escala: 'A'
+    atributoBase: 'Destreza', escala: '0'
   },
   "Pistola de pulso": {
     nome: "Pistola de pulso",
@@ -299,7 +299,7 @@ export const WEAPON_FORMULAS: Record<string, WeaponFormula> = {
     perfuracaoMult: 1, perfuracaoBonus: 0,
     durabilidadeMult: 1, durabilidadeBonus: 0,
     acertoBase: 14, danoBase: "2d8", pesoBase: 5, volumeBase: 3,
-    atributoBase: 'Destreza', escala: 'A'
+    atributoBase: 'Destreza', escala: '0'
   },
   "Faca de arremesso": {
     nome: "Faca de arremesso",

@@ -89,7 +89,8 @@ export interface MoonPhaseInfo {
 }
 
 export const getMoonPhase = (day: number, month: number = 1, year: number = 2024): MoonPhaseInfo => {
-  const cycleDay = ((Math.abs(day || 1) - 1) % 28) + 1;
+  const absDays = dateToAbsoluteDays(day, month, year);
+  const cycleDay = (((absDays - 1) % 28) + 28) % 28 + 1;
   if (cycleDay <= 3) {
     return { name: "Lua Nova", description: "Céu escuro, escuridão densa", icon: "🌑" };
   } else if (cycleDay <= 7) {
@@ -110,9 +111,12 @@ export const getMoonPhase = (day: number, month: number = 1, year: number = 2024
 };
 
 export const dateToAbsoluteDays = (day: number, month: number, year: number = 0): number => {
-  let totalDays = (year || 0) * 365;
-  totalDays += Math.floor((year || 0) / 4);
+  const y = year || 0;
   const m = Math.max(1, Math.min(12, month || 1));
+  const leapYearsBefore = m > 2
+    ? Math.floor(y / 4) - Math.floor(y / 100) + Math.floor(y / 400)
+    : Math.floor((y - 1) / 4) - Math.floor((y - 1) / 100) + Math.floor((y - 1) / 400);
+  let totalDays = y * 365 + leapYearsBefore;
   for (let i = 0; i < m - 1; i++) {
     totalDays += DAYS_IN_MONTH[i];
   }

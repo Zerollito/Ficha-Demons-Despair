@@ -57,12 +57,14 @@ export const SupabaseConfigModal: React.FC<SupabaseConfigModalProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string; latency?: number } | null>(null);
+  const [confirmingLogout, setConfirmingLogout] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
       const cfg = getSupabaseConfig();
       setUrlInput(cfg.url || "http://127.0.0.1:54321");
       setKeyInput(cfg.anonKey || "");
+      setConfirmingLogout(false);
       setTestResult(null);
     }
   }, [isOpen]);
@@ -376,20 +378,39 @@ export const SupabaseConfigModal: React.FC<SupabaseConfigModalProps> = ({
                   <UserIcon size={14} className="text-amber-500" />
                   <span className="truncate max-w-[200px]">{currentUser.email}</span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (window.confirm("Deseja realmente sair da conta?")) {
-                      logout();
-                      showToast("Você saiu da conta.", "info");
-                      onClose();
-                    }
-                  }}
-                  className="py-1.5 px-3 bg-red-600/20 hover:bg-red-600/30 text-red-400 border border-red-500/30 rounded-lg text-xs font-bold transition-all uppercase tracking-wider flex items-center gap-1 cursor-pointer"
-                >
-                  <LogOut size={13} />
-                  Sair da Conta
-                </button>
+                {confirmingLogout ? (
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] text-red-400 font-bold">Sair?</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmingLogout(false);
+                        logout();
+                        showToast("Você saiu da conta.", "info");
+                        onClose();
+                      }}
+                      className="py-1 px-2.5 bg-red-600 hover:bg-red-500 text-white rounded-lg text-xs font-bold transition-all uppercase tracking-wider cursor-pointer"
+                    >
+                      Confirmar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmingLogout(false)}
+                      className="py-1 px-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded-lg text-xs font-bold transition-all uppercase tracking-wider cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingLogout(true)}
+                    className="py-1.5 px-3 bg-red-600/20 hover:bg-red-600/30 text-red-400 border border-red-500/30 rounded-lg text-xs font-bold transition-all uppercase tracking-wider flex items-center gap-1 cursor-pointer"
+                  >
+                    <LogOut size={13} />
+                    Sair da Conta
+                  </button>
+                )}
               </>
             ) : (
               <button

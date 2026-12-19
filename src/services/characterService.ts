@@ -416,17 +416,37 @@ export const subscribeToUserCharacters = (
         const docData = doc.data();
         if (!docData) return;
         
-        let charData: any = docData.data;
-        if (typeof charData === 'string') {
-          try { charData = JSON.parse(charData); } catch (e) { charData = docData; }
-        } else if (!charData || typeof charData !== 'object') {
-          charData = docData;
+        const { data: _rawData, ...docRest } = docData;
+        let nestedData: any = _rawData;
+        if (typeof nestedData === 'string') {
+          try { nestedData = JSON.parse(nestedData); } catch (e) { nestedData = null; }
+        }
+        const layers: Record<string, any>[] = [docRest];
+        let curNested: any = nestedData && typeof nestedData === 'object' && !Array.isArray(nestedData) ? nestedData : null;
+        let depth = 0;
+        while (curNested && typeof curNested === 'object' && !Array.isArray(curNested) && depth < 12) {
+          const { data: nextNested, ...rest } = curNested;
+          layers.push(rest);
+          if (typeof nextNested === 'string') {
+            try {
+              const parsed = JSON.parse(nextNested);
+              curNested = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+            } catch { curNested = null; }
+          } else if (nextNested && typeof nextNested === 'object' && !Array.isArray(nextNested)) {
+            curNested = nextNested;
+          } else {
+            curNested = null;
+          }
+          depth++;
+        }
+        const flatChar: Record<string, any> = {};
+        for (let i = layers.length - 1; i >= 0; i--) {
+          Object.assign(flatChar, layers[i]);
         }
 
-        const mergedTs = charData.updatedAt || docData.updated_at || charData.updated_at;
+        const mergedTs = flatChar.updatedAt || docData.updated_at || flatChar.updated_at;
         const char = {
-          ...docData,
-          ...charData,
+          ...flatChar,
           ...(mergedTs ? { updatedAt: mergedTs, updated_at: mergedTs } : {})
         } as Character;
         const docEmail = (docData.user_email || char.userEmail || "").trim().toLowerCase();
@@ -538,9 +558,20 @@ export const subscribeToUserCharacters = (
 
 export const isFirearmItem = (item: any): boolean => {
   if (!item) return false;
-  const cat = (item.categoria || "").toLowerCase();
-  const type = (item.tipo || "").toLowerCase();
+  const cat = (item.categoria || "").toLowerCase().trim();
+  const type = (item.tipo || "").toLowerCase().trim();
   const name = (item.nome || item.name || "").toLowerCase();
+  if (
+    type === 'munição' ||
+    type === 'municao' ||
+    type === 'armadura' ||
+    type === 'acessório' ||
+    type === 'acessorio' ||
+    cat === 'munição' ||
+    cat === 'municao'
+  ) {
+    return false;
+  }
   return cat === 'arma de fogo' || 
          type === 'arma de fogo' || 
          name.includes('pistola') || 
@@ -562,7 +593,7 @@ export const isBowItem = (item: any): boolean => {
 
 export const getMaxCapacity = (weapon: any): number => {
   if (!weapon) return 6;
-  const isBow = (weapon.categoria || "").toLowerCase() === "arco" || (weapon.tipo || "").toLowerCase().includes("arco");
+  const isBow = isBowItem(weapon);
   const total = weapon.municaoTotal !== undefined && weapon.municaoTotal !== null && weapon.municaoTotal !== 0 ? Number(weapon.municaoTotal) : null;
   const pente = weapon.capacidadePente !== undefined && weapon.capacidadePente !== null && weapon.capacidadePente !== 0 ? Number(weapon.capacidadePente) : null;
   
@@ -586,7 +617,7 @@ export const handleReload = async (
   }
   if (!weapon) return;
 
-  const isBow = (weapon.categoria || "").toLowerCase() === "arco" || (weapon.tipo || "").toLowerCase().includes("arco");
+  const isBow = isBowItem(weapon);
   let ammo = inventoryItems.find(i => i.id === ammoId);
   if (!ammo || (ammo.quantidade || 0) <= 0) {
     ammo = inventoryItems.find(i => {
@@ -608,10 +639,15 @@ export const handleReload = async (
   }
   const actualAmmoId = ammo.id;
 
-  const currentMagazine = (weapon as any).magazineAmmo || [];
+  let currentMagazine = Array.isArray((weapon as any).magazineAmmo) ? [...(weapon as any).magazineAmmo] : [];
+  if (typeof weapon.municaoCarregada === 'number' && weapon.municaoCarregada < currentMagazine.length) {
+    currentMagazine = currentMagazine.slice(0, weapon.municaoCarregada);
+  }
+  const legacyLoaded = typeof weapon.municaoCarregada === 'number' && weapon.municaoCarregada > 0 ? weapon.municaoCarregada : 0;
+  const effectiveLoaded = Math.max(currentMagazine.length, legacyLoaded);
   const maxCapacity = getMaxCapacity(weapon);
   
-  if (currentMagazine.length >= maxCapacity) {
+  if (effectiveLoaded >= maxCapacity) {
     await addCombatLog(campaignId, { msg: isBow ? "A aljava/arco já está com capacidade máxima!" : "O pente já está cheio!", type: 'error' });
     return;
   }
@@ -624,15 +660,14 @@ export const handleReload = async (
 
   const updatedWeaponProps = {
     ...weapon,
-    municaoCarregada: newMagazine.length,
+    municaoCarregada: effectiveLoaded + amountToLoad,
     magazineAmmo: newMagazine,
     bulletId: !isBow ? actualAmmoId : undefined,
     arrowId: isBow ? actualAmmoId : undefined,
     corte: Number(ammo.corte) || 0,
     perfuracao: Number(ammo.perfuracao) || 0,
     impacto: Number(ammo.impacto) || 0,
-    resistencia: Number(ammo.resistencia) || 0,
-    ...(ammo.dano ? { municaoDano: ammo.dano } : {})
+    resistencia: Number(ammo.resistencia) || 0
   };
 
   charUpdates.armas = char.armas.map(w => w.id === weaponId ? updatedWeaponProps : w);
@@ -668,7 +703,7 @@ export const handleReloadAll = async (
   }
   if (!weapon) return;
 
-  const isBow = (weapon.categoria || "").toLowerCase() === "arco" || (weapon.tipo || "").toLowerCase().includes("arco");
+  const isBow = isBowItem(weapon);
   let ammo = inventoryItems.find(i => i.id === ammoId);
   if (!ammo || (ammo.quantidade || 0) <= 0) {
     ammo = inventoryItems.find(i => {
@@ -690,15 +725,20 @@ export const handleReloadAll = async (
   }
   const actualAmmoId = ammo.id;
 
-  const currentMagazine = (weapon as any).magazineAmmo || [];
+  let currentMagazine = Array.isArray((weapon as any).magazineAmmo) ? [...(weapon as any).magazineAmmo] : [];
+  if (typeof weapon.municaoCarregada === 'number' && weapon.municaoCarregada < currentMagazine.length) {
+    currentMagazine = currentMagazine.slice(0, weapon.municaoCarregada);
+  }
+  const legacyLoaded = typeof weapon.municaoCarregada === 'number' && weapon.municaoCarregada > 0 ? weapon.municaoCarregada : 0;
+  const effectiveLoaded = Math.max(currentMagazine.length, legacyLoaded);
   const maxCapacity = getMaxCapacity(weapon);
   
-  if (currentMagazine.length >= maxCapacity) {
+  if (effectiveLoaded >= maxCapacity) {
     await addCombatLog(campaignId, { msg: isBow ? "A aljava/arco já está com capacidade máxima!" : "O pente já está cheio!", type: 'error' });
     return;
   }
 
-  const needed = maxCapacity - currentMagazine.length;
+  const needed = maxCapacity - effectiveLoaded;
   const amountToLoad = Math.min(ammo.quantidade || 0, needed);
   
   const charUpdates: any = {};
@@ -708,15 +748,14 @@ export const handleReloadAll = async (
 
   const updatedWeaponProps = {
     ...weapon,
-    municaoCarregada: newMagazine.length,
+    municaoCarregada: effectiveLoaded + amountToLoad,
     magazineAmmo: newMagazine,
     bulletId: !isBow ? actualAmmoId : undefined,
     arrowId: isBow ? actualAmmoId : undefined,
     corte: Number(ammo.corte) || 0,
     perfuracao: Number(ammo.perfuracao) || 0,
     impacto: Number(ammo.impacto) || 0,
-    resistencia: Number(ammo.resistencia) || 0,
-    ...(ammo.dano ? { municaoDano: ammo.dano } : {})
+    resistencia: Number(ammo.resistencia) || 0
   };
 
   charUpdates.armas = char.armas.map(w => w.id === weaponId ? updatedWeaponProps : w);

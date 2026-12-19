@@ -22,7 +22,11 @@ export const exportJSON = (state: AppState) => {
   downloadAnchorNode.remove();
 };
 
-export const importJSON = (e: React.ChangeEvent<HTMLInputElement>, callback: (state: AppState) => void) => {
+export const importJSON = (
+  e: React.ChangeEvent<HTMLInputElement>,
+  callback: (state: AppState) => void,
+  onError?: (message: string) => void
+) => {
   const file = e.target.files?.[0];
   if (file) {
     const reader = new FileReader();
@@ -31,10 +35,12 @@ export const importJSON = (e: React.ChangeEvent<HTMLInputElement>, callback: (st
         const json = JSON.parse(event.target?.result as string);
         if (json.characters && json.activeCharacterId) {
           callback(json);
+        } else {
+          onError?.("Arquivo JSON inválido.");
         }
       } catch (err) {
         console.error("Error importing JSON", err);
-        alert("Arquivo JSON inválido.");
+        onError?.("Arquivo JSON inválido.");
       }
     };
     reader.readAsText(file);

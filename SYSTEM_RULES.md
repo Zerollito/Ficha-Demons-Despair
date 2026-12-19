@@ -240,12 +240,12 @@ Munições são consumíveis necessários para o uso de armas à distância (arc
 
 ### Integração VTT e Ficha Técnica
 - Tanto a Ficha Técnica quanto o VTT permitem selecionar a munição (flecha ou bala) a partir dos compartimentos do personagem.
-- Ao selecionar ou recarregar a munição, os níveis de Corte, Perfuração, Impacto, Resistência e o Dano da arma são atualizados para refletir a munição ativa.
+- Ao selecionar ou recarregar a munição, apenas os níveis de Corte, Perfuração, Impacto, Resistência e efeitos da arma são atualizados para refletir a munição ativa — o **dano** permanece sempre o da própria arma.
 - A cada disparo no VTT ou rolagem com consumo, a munição carregada é reduzida do pente (`magazineAmmo` / `municaoCarregada`). Caso `magazineAmmo` esteja temporariamente vazio mas `municaoCarregada` possua valor positivo, o valor é decrementado sem zerar indevidamente o pente.
-- O dano do disparo com arma de fogo utiliza prioritariamente a fórmula de dano da bala carregada no pente (`magazineAmmo[0]`), ou configurada em `bulletId` / `municaoDano`, sobrepondo qualquer dano base zerado configurado na arma. Disparos descarregados são estritamente bloqueados com aviso de arma descarregada.
+- O dano do disparo com arma de fogo ou arco utiliza **sempre** a fórmula de dano configurada na própria arma (`weapon.dano`). Munições não possuem dano próprio. Disparos descarregados são estritamente bloqueados com aviso de arma descarregada.
 
 ### Geração Procedural de Inimigos (Gerador do VTT)
-- **Inimigos Atiradores (Armas de Fogo e Arcos)**: São gerados obrigatoriamente com estoque de munição em seu inventário principal (24 a 36 unidades de balas, flechas ou virotes com material compatível ao seu nível) e armas pré-carregadas (`magazineAmmo`, `municaoCarregada`, `bulletId`/`arrowId`), com seus níveis de ataque físico (Corte, Perfuração, Impacto), resistência e dano sincronizados com a munição ativa.
+- **Inimigos Atiradores (Armas de Fogo e Arcos)**: São gerados obrigatoriamente com estoque de munição em seu inventário principal (24 a 36 unidades de balas, flechas ou virotes com material compatível ao seu nível) e armas pré-carregadas (`magazineAmmo`, `municaoCarregada`, `bulletId`/`arrowId`), com seus níveis de ataque físico (Corte, Perfuração, Impacto) e resistência sincronizados com a munição ativa (mantendo o dano próprio da arma).
 - **Armas Brancas**: São categorizadas explicitamente como `'Arma Branca'` e possuem obrigatoriamente níveis de ataque físico úteis (mínimo Lvl 1 na modalidade principal da fórmula da arma), garantindo que nenhuma arma corpo a corpo gerada apareça inutilizável ou sem nível de ataque.
 
 ---

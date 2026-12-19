@@ -422,7 +422,7 @@ export const getEthnicityById = (idOrName?: string): Ethnicity => {
     return ETHNICITIES.find((e) => e.id === 'daedra') || ETHNICITIES[0];
   }
   if (normalizedQuery.includes('shentil') || normalizedQuery.includes('cidade central')) {
-    return ETHNICITIES.find((e) => e.id === 'shentil') || ETHNICITIES[0];
+    return ETHNICITIES.find((e) => e.id === 'cidade_central') || ETHNICITIES[0];
   }
   if (normalizedQuery.includes('dellmont')) {
     return ETHNICITIES.find((e) => e.id === 'dellmont') || ETHNICITIES[0];
@@ -434,13 +434,13 @@ export const getEthnicityById = (idOrName?: string): Ethnicity => {
     return ETHNICITIES.find((e) => e.id === 'subterraneos') || ETHNICITIES[0];
   }
   if (normalizedQuery.includes('copas')) {
-    return ETHNICITIES.find((e) => e.id === 'copas') || ETHNICITIES[0];
+    return ETHNICITIES.find((e) => e.id === 'povos_copas') || ETHNICITIES[0];
   }
   if (normalizedQuery.includes('hibrid')) {
     return ETHNICITIES.find((e) => e.id === 'hibridos') || ETHNICITIES[0];
   }
   if (normalizedQuery.includes('enevoado') || normalizedQuery.includes('monge')) {
-    return ETHNICITIES.find((e) => e.id === 'pico_enevoado') || ETHNICITIES[0];
+    return ETHNICITIES.find((e) => e.id === 'monges_nevoa') || ETHNICITIES[0];
   }
   if (normalizedQuery.includes('nativo')) {
     // Default to goundospauh if general "Nativo" or "Nativos"
@@ -448,6 +448,17 @@ export const getEthnicityById = (idOrName?: string): Ethnicity => {
   }
 
   return ETHNICITIES[0];
+};
+
+export const getEthnicityStrengthDamageBonus = (
+  ethnicityOrId: Ethnicity | string | undefined
+): number => {
+  const eth =
+    typeof ethnicityOrId === 'string' || !ethnicityOrId
+      ? getEthnicityById(ethnicityOrId as string | undefined)
+      : ethnicityOrId;
+  if (!eth) return 0;
+  return eth.id === 'lochcliff' || eth.id === 'stonebarrow' ? 2 : 0;
 };
 
 export const getEthnicityProficiencyModifier = (

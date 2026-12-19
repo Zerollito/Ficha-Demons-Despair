@@ -480,6 +480,18 @@ export const deleteCampaign = async (campaignId: string) => {
       console.error("[Supabase deleteCampaign] Error:", error);
       throw error;
     }
+
+    // Purga também no backend Express para evitar que a campanha ressuscite do store local
+    try {
+      const res = await fetch(`/api/campaigns/${encodeURIComponent(campaignId)}`, {
+        method: 'DELETE'
+      });
+      if (!res.ok) {
+        console.warn("[deleteCampaign] Express DELETE returned:", res.status);
+      }
+    } catch (apiErr) {
+      console.warn("[deleteCampaign] Express DELETE failed:", apiErr);
+    }
   } catch (error) {
     console.error("[Supabase deleteCampaign] Failed:", error);
     throw error;
@@ -807,22 +819,7 @@ export const subscribeToCampaignCharacters = (campaignId: string, onUpdate: (cha
         console.warn("[subscribeToCampaignCharacters] Camp row fetch warning:", err);
       }
 
-      // 2.1 Também conferir no endpoint /api/campaigns/:id
-      try {
-        const cRes = await fetch(`/api/campaigns/${encodeURIComponent(campaignId)}`);
-        if (cRes.ok) {
-          const cData = await cRes.json();
-          const camp = cData?.campaign;
-          if (camp && Array.isArray(camp.playerCharacters)) {
-            for (const pc of camp.playerCharacters) {
-              if (pc && pc.id && !blacklist.has(pc.id) && !seenIds.has(pc.id)) {
-                seenIds.add(pc.id);
-                matchedCharacters.push({ ...pc, campaignId });
-              }
-            }
-          }
-        }
-      } catch (e) {}
+      // 2.1 Dados da campanha já obtidos via consulta da tabela acima; rota /api/campaigns/:id não existe.
 
       // 3. Buscar fichas do banco de dados estritamente pelo campaign_id
       try {
@@ -834,14 +831,35 @@ export const subscribeToCampaignCharacters = (campaignId: string, onUpdate: (cha
         if (charRows && Array.isArray(charRows)) {
           for (const docData of charRows) {
             if (!docData) continue;
-            let charData: any = docData.data;
-            if (typeof charData === 'string') {
-              try { charData = JSON.parse(charData); } catch (e) { charData = docData; }
-            } else if (!charData || typeof charData !== 'object') {
-              charData = docData;
+            const { data: _rawData, ...docRest } = docData;
+            let nestedData: any = _rawData;
+            if (typeof nestedData === 'string') {
+              try { nestedData = JSON.parse(nestedData); } catch (e) { nestedData = null; }
+            }
+            const layers: Record<string, any>[] = [docRest];
+            let curNested: any = nestedData && typeof nestedData === 'object' && !Array.isArray(nestedData) ? nestedData : null;
+            let depth = 0;
+            while (curNested && typeof curNested === 'object' && !Array.isArray(curNested) && depth < 12) {
+              const { data: nextNested, ...rest } = curNested;
+              layers.push(rest);
+              if (typeof nextNested === 'string') {
+                try {
+                  const parsed = JSON.parse(nextNested);
+                  curNested = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+                } catch { curNested = null; }
+              } else if (nextNested && typeof nextNested === 'object' && !Array.isArray(nextNested)) {
+                curNested = nextNested;
+              } else {
+                curNested = null;
+              }
+              depth++;
+            }
+            const flatChar: Record<string, any> = {};
+            for (let i = layers.length - 1; i >= 0; i--) {
+              Object.assign(flatChar, layers[i]);
             }
 
-            const char = { ...docData, ...charData } as Character;
+            const char = flatChar as Character;
             char.userEmail = (docData.user_email || char.userEmail || "").trim().toLowerCase();
 
             if (!char.id || blacklist.has(char.id) || seenIds.has(char.id)) continue;

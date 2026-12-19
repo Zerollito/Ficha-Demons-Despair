@@ -83,6 +83,19 @@ export const Bestiary: React.FC<BestiaryProps> = React.memo(({ onMonsterSelect, 
   const [searchTerm, setSearchTerm] = useState("");
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const showNotice = (msg: string) => {
+    setError(null);
+    setNotice(msg);
+    setTimeout(() => setNotice(prev => (prev === msg ? null : prev)), 4000);
+  };
+
+  const showError = (msg: string) => {
+    setNotice(null);
+    setError(msg);
+    setTimeout(() => setError(prev => (prev === msg ? null : prev)), 5000);
+  };
 
   const hasSeededRef = useRef(false);
   const hasCompletedMigrationRef = useRef(false);
@@ -318,7 +331,7 @@ export const Bestiary: React.FC<BestiaryProps> = React.memo(({ onMonsterSelect, 
         } as BestiaryMonster);
       }
     }
-    alert("Monstros base sincronizados e atualizados com sucesso!");
+    showNotice("Monstros base sincronizados e atualizados com sucesso!");
   };
 
   const handleDelete = async (id: string) => {
@@ -369,7 +382,7 @@ export const Bestiary: React.FC<BestiaryProps> = React.memo(({ onMonsterSelect, 
 
   const exportAllMonstersJSON = () => {
     if (uniqueMonsters.length === 0) {
-      alert("Nenhuma criatura para exportar!");
+      showError("Nenhuma criatura para exportar!");
       return;
     }
     try {
@@ -433,7 +446,7 @@ export const Bestiary: React.FC<BestiaryProps> = React.memo(({ onMonsterSelect, 
           savedList.push(finalMonster);
         }
 
-        alert(savedList.length === 1 ? "Criatura importada com sucesso!" : `${savedList.length} criaturas importadas com sucesso!`);
+        showNotice(savedList.length === 1 ? "Criatura importada com sucesso!" : `${savedList.length} criaturas importadas com sucesso!`);
       } catch (err: any) {
         console.error("Erro ao importar JSON do bestiário:", err);
         setError(err.message || "Erro ao importar criaturas.");
@@ -519,6 +532,16 @@ export const Bestiary: React.FC<BestiaryProps> = React.memo(({ onMonsterSelect, 
           </div>
         )}
       </div>
+
+      {notice && (
+        <motion.div 
+          initial={{ opacity: 0, y: -20 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 px-4 py-2 rounded-xl text-xs font-bold text-center"
+        >
+          {notice}
+        </motion.div>
+      )}
 
       {error && (
         <motion.div 
